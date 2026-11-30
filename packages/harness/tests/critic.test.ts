@@ -517,7 +517,8 @@ test("cost: the review's tokens and USD are in usage and cost_usd and in side_re
   const loopCost = loop.reduce((total, event) => total + event.cost_usd, 0);
   const sideCost = side.reduce((total, event) => total + event.cost_usd, 0);
   assert.ok(sideCost > 0);
-  assert.ok(Math.abs(run1.result.cost_usd! - (loopCost + sideCost)) < 1e-6);
+  // Each event rounds cost_usd to 6 decimals (±5e-7), while result.cost_usd rounds the unrounded sum.
+  assert.ok(Math.abs(run1.result.cost_usd! - (loopCost + sideCost)) <= (loop.length + side.length + 1) * 5e-7 + 1e-12);
   const critic = run1.result.side_requests?.critic;
   assert.deepEqual(critic && { requests: critic.requests, output: critic.output_tokens }, { requests: 2, output: sum("output", side) });
   const check = criticCheck(run1.events);
