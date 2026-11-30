@@ -163,6 +163,11 @@ test("the vigenere case: os.path.join(DATA_DIR, 'words.txt') with DATA_DIR from 
   assert.ok(candidates.includes("/app/data/words.txt"), JSON.stringify(candidates));
   assert.ok(candidates.includes("/app/data/sample_ciphertext.txt"));
   assert.ok(!candidates.some((path) => path.startsWith("/usr/") || path.startsWith("/tmp/")));
+  // A workspace under /tmp (as on Linux) keeps its own files while still excluding sibling /tmp paths.
+  const tmpCandidates = fileCandidates(cracker, "/tmp/work/cracker.py", "/tmp/work");
+  assert.ok(tmpCandidates.includes("/tmp/work/data/words.txt"), JSON.stringify(tmpCandidates));
+  assert.ok(!tmpCandidates.includes("/tmp/x.txt"), JSON.stringify(tmpCandidates));
+  assert.ok(!tmpCandidates.some((path) => path.startsWith("/usr/")));
 });
 
 test("python imports: top-level modules of import, from-import and importlib by literal; relative imports are not packages", () => {

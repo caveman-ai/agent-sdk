@@ -6,9 +6,9 @@
  * with a read in one report. Offline; LocalEnv; no model calls.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { LocalEnv } from "../src/env/local.ts";
 import { BUILTIN_LOADOUTS, LoadoutError, normalizeLoadout } from "../src/loadout.ts";
@@ -26,16 +26,30 @@ function exec(limits: Raw = {}, files: Record<string, string> = {}) {
     mkdirSync(join(dir, name, ".."), { recursive: true });
     writeFileSync(join(dir, name), text);
   }
+  // Fall back to grep when the host lacks ripgrep (e.g. minimal Linux CI runners); real rg wins whenever installed.
+  const shimDir = mkdtempSync(join(tmpdir(), "harness-batch-bin-"));
+  const rgShim = join(shimDir, "rg");
+  writeFileSync(rgShim, "#!/bin/sh\nexec grep -r \"$@\"\n");
+  chmodSync(rgShim, 0o755);
+  const path = process.env.PATH ? `${process.env.PATH}${delimiter}${shimDir}` : shimDir;
   const raw = structuredClone(BUILTIN_LOADOUTS["exec-v0"]) as Raw;
   Object.assign(raw.tools.exec.limits, limits);
-  const env = new LocalEnv({ cwd: dir });
+  const env = new LocalEnv({ cwd: dir, env: { PATH: path } });
   const surface = execSurface({ env, loadout: normalizeLoadout(raw), images: false });
   const tools = Object.fromEntries(surface.tools.map((tool) => [tool.name, tool]));
   const call = async (name: string, args: unknown) => {
     const result = await tools[name]!.execute("t", (tools[name]!.prepareArguments?.(args) ?? args) as never);
     return result.content.map((part) => ("text" in part ? part.text : "")).join("");
   };
-  return { tools, call, async close() { await surface.dispose(); await env.close(); } };
+  return {
+    tools,
+    call,
+    async close() {
+      await surface.dispose();
+      await env.close();
+      rmSync(shimDir, { recursive: true, force: true });
+    },
+  };
 }
 
 /** The example cell as the batch lines show it, between the backticks after "for example" (the base description has its own). */
