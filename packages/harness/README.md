@@ -1,11 +1,16 @@
 # `@caveman-ai/harness` (Caveman Harness v4)
 
-Open-source (Apache-2.0) loadout-driven agent harness built on Pi, and the
-execution engine behind `@caveman-ai/agent` (`@caveman-ai/agent/harness`) and
-Caveman Code. Pi owns the model loop; a loadout declares the prompt sections,
-model-native tool surface (`compact` or Codex-style `exec` QuickJS cells),
-limits, policy, and wire options as hashable JSON. Every version is
-`bundle_sha256 + loadout_hash`.
+Open-source (Apache-2.0) loadout-driven agent harness built gratefully on
+[Pi](https://github.com/earendil-works/pi) (Mario Zechner & Earendil Works,
+MIT), [quickjs-wasi](https://github.com/vercel-labs/quickjs-wasi) (Vercel Labs,
+MIT), and [TypeBox](https://github.com/sinclairzx81/typebox) (Haydn Paterson,
+MIT). It is the execution engine behind `@caveman-ai/agent`
+(`@caveman-ai/agent/harness`) and Caveman Code. Pi owns the model loop; a
+loadout declares the prompt sections, model-native tool surface (`compact` or
+Codex-style `exec` QuickJS cells), limits, policy, and wire options as hashable
+JSON. Every version is `bundle_sha256 + loadout_hash`. See [`NOTICE`](./NOTICE)
+and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) for bundled
+third-party license texts.
 
 Import it directly via `@caveman-ai/agent/harness` or `@caveman-ai/harness`, or
 run the bundled CLI (`caveman-harness`).

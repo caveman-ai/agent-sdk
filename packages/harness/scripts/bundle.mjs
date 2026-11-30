@@ -50,7 +50,7 @@ await build({
     },
   ],
   // Bundled CommonJS dependencies call require(); give the ESM bundle one.
-  banner: { js: "#!/usr/bin/env node\nimport { createRequire as __harnessCreateRequire } from \"node:module\";\nconst require = __harnessCreateRequire(import.meta.url);" },
+  banner: { js: "#!/usr/bin/env node\n/*! Includes Pi (@earendil-works/pi-*, MIT), quickjs-wasi (MIT), and TypeBox (MIT); see NOTICE and THIRD_PARTY_NOTICES.md */\nimport { createRequire as __harnessCreateRequire } from \"node:module\";\nconst require = __harnessCreateRequire(import.meta.url);" },
 });
 
 // The library (src/lib.ts, the product's entry): the same VM and worker embedded, no shebang.
@@ -83,7 +83,7 @@ await build({
       },
     },
   ],
-  banner: { js: "import { createRequire as __harnessCreateRequire } from \"node:module\";\nconst require = __harnessCreateRequire(import.meta.url);" },
+  banner: { js: "/*! Includes Pi (@earendil-works/pi-*, MIT), quickjs-wasi (MIT), and TypeBox (MIT); see NOTICE and THIRD_PARTY_NOTICES.md */\nimport { createRequire as __harnessCreateRequire } from \"node:module\";\nconst require = __harnessCreateRequire(import.meta.url);" },
 });
 copyFileSync(join(root, "types", "lib.d.ts"), join(root, "dist", "lib.d.ts"));
 copyFileSync(join(root, "types", "lib.d.ts"), join(root, "dist", "lib.d.mts"));

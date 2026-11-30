@@ -69,3 +69,7 @@ When driven as a headless subprocess, `caveman-harness` returns stable exit code
 | `4` | Cancelled by caller |
 | `5` | Parked waiting for approval, external tool result, or timer |
 | `6` | Idle between turns; safe to hibernate and resume from event log |
+
+## Acknowledgments
+
+`@caveman-ai/harness` builds gratefully on [Pi](https://github.com/earendil-works/pi) (Mario Zechner & Earendil Works, MIT) for the model wire, turn loop, and code-mode worker, [quickjs-wasi](https://github.com/vercel-labs/quickjs-wasi) (Vercel Labs, MIT) for sandboxed QuickJS-NG WebAssembly cells, and [TypeBox](https://github.com/sinclairzx81/typebox) (Haydn Paterson, MIT) for JSON Schema typing. Full license notices ship in [`NOTICE`](https://github.com/caveman-ai/agent-sdk/blob/main/NOTICE) and [`THIRD_PARTY_NOTICES.md`](https://github.com/caveman-ai/agent-sdk/blob/main/THIRD_PARTY_NOTICES.md).

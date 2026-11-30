@@ -27,6 +27,8 @@ try {
   copyFileSync(join(root, "dist", "testing.mjs"), join(stage, "dist", "testing.mjs"));
   copyFileSync(join(root, "dist", "testing.d.ts"), join(stage, "dist", "testing.d.ts"));
   copyFileSync(join(root, "LICENSE"), join(stage, "LICENSE"));
+  copyFileSync(join(root, "NOTICE"), join(stage, "NOTICE"));
+  copyFileSync(join(root, "THIRD_PARTY_NOTICES.md"), join(stage, "THIRD_PARTY_NOTICES.md"));
   writeFileSync(join(stage, "package.json"), `${JSON.stringify({
     name: "@caveman-ai/harness",
     version: pkg.libVersion ?? pkg.version,
@@ -40,7 +42,7 @@ try {
       "./testing": { types: "./dist/testing.d.ts", import: "./dist/testing.mjs" },
     },
     types: "./dist/lib.d.ts",
-    files: ["dist/lib.mjs", "dist/lib.d.ts", "dist/testing.mjs", "dist/testing.d.ts", "LICENSE"],
+    files: ["dist/lib.mjs", "dist/lib.d.ts", "dist/testing.mjs", "dist/testing.d.ts", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"],
   }, null, 2)}\n`);
   const out = execFileSync("npm", ["pack", "--json", "--pack-destination", stage], { cwd: stage, encoding: "utf8" });
   const [{ filename }] = JSON.parse(out);

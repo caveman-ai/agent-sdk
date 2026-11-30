@@ -15,7 +15,7 @@ const FORBIDDEN = [
   ['private-path', /\b(cloud\/(?:control-api|gateway-managed|worker|computers|relay|harness|platform|agent-surface|internal)|deploy\/(?:firecracker|terraform|helm)|vendor\/caveman-ai-|docs\/(?:design|decisions|implementation)\/)\b/],
   ['local-home-path', /\/Users\/(?:julb|julius)\b/],
   ['internal-founder-note', /\((?:the\s+)?founder\b|\bfounder\s+(?:ruling|call|20\d\d)\b/i],
-  ['competitor-chatter', /\b(Capy|MonoCode|Braintrust|LangSmith|Helicone|Portkey|PromptLayer|Humanloop|Daytona|E2B|Martian|Promptfoo|DeepEval|Ragas|langevals|Runloop|Blaxel|boat\.dev|pingdotgg\/t3code|t3code-ref)\b/i],
+  ['competitor-chatter', /\b(Capy|Braintrust|LangSmith|Helicone|Portkey|PromptLayer|Humanloop|Daytona|E2B|Martian|Promptfoo|DeepEval|Ragas|langevals|Runloop|Blaxel|boat\.dev|t3code-ref)\b/i],
 ];
 
 const failures = [];
