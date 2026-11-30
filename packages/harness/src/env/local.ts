@@ -363,10 +363,12 @@ export class LocalEnv implements ExecEnv {
       proc.killed = true;
       this.killGroup(proc);
     }
+    const signalled: number[] = [];
     for (const [group, orphaned] of this.groups) { // none on Windows
       if (orphaned && !groupAlive(group)) continue; // emptied since the last probe: the id may not be ours any more
       try {
         process.kill(-group, "SIGKILL");
+        signalled.push(group);
       } catch {
         // already gone
       }
@@ -378,7 +380,14 @@ export class LocalEnv implements ExecEnv {
       this.reaper.stdin?.end("\n"); // an empty list: the reaper exits without killing anything
       this.reaper = undefined;
     }
-    await Promise.race([Promise.all(live.map((proc) => proc.done)), new Promise((done) => setTimeout(done, 2_000))]);
+    const deadline = Date.now() + 2_000;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.all(live.map((proc) => proc.done)),
+      new Promise<void>((done) => { timer = setTimeout(done, 2_000); }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    await waitGroupsGone(signalled, Math.max(0, deadline - Date.now()));
     this.procs.clear();
     if (this.scratch !== undefined && !this.keepScratch) {
       const path = await this.scratch.catch(() => undefined);
@@ -605,5 +614,17 @@ function groupAlive(group: number): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** Wait until signalled process groups have no live members left (bounded by `timeoutMs`). */
+async function waitGroupsGone(groups: number[], timeoutMs: number): Promise<void> {
+  if (groups.length === 0) return;
+  let remaining = groups.filter(groupAlive);
+  if (remaining.length === 0 || timeoutMs <= 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (remaining.length > 0 && Date.now() < deadline) {
+    await new Promise<void>((done) => setTimeout(done, Math.min(10, Math.max(1, deadline - Date.now()))));
+    remaining = remaining.filter(groupAlive);
   }
 }
