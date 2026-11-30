@@ -66,7 +66,7 @@ test("close() still kills a live server a finished command left behind", async (
     const sleeper = Number(started.output.trim());
     assert.ok(alive(sleeper));
     await env.close();
-    assert.ok(await until(() => !alive(sleeper), 2_000));
+    assert.equal(alive(sleeper), false, "orphaned process is gone before close() resolves");
   } finally {
     await env.close();
   }
