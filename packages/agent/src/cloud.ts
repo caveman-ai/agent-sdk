@@ -11,14 +11,17 @@ import type { Transport } from "./session.ts";
 import { CavemanError, type SessionEvent, type UserEvent } from "./types.ts";
 
 export interface CloudStart {
+  /** A live deployment's name or id. When set, starts a session through the deployment instead of publishing/referencing an agent directly. */
+  readonly deployment?: string;
   /** A published agent's id or name, or an agent file's text to publish first (a new version only when it changed). */
-  readonly agent: { readonly ref: string } | { readonly name: string; readonly file: string } | undefined;
-  readonly repo: string;
+  readonly agent?: { readonly ref: string } | { readonly name: string; readonly file: string } | undefined;
+  readonly repo?: string;
   readonly baseBranch?: string;
   readonly task: string;
   readonly model?: string;
   readonly budgetUsd?: number;
   readonly metadata?: Readonly<Record<string, string>>;
+  readonly subject?: Readonly<Record<string, string>>;
 }
 
 const RECONNECT_DELAYS_MS = [250, 1000, 3000, 5000];
@@ -52,17 +55,29 @@ async function publish(client: Agents, name: string, file: string): Promise<{ id
 }
 
 export async function startCloud(client: Agents, start: CloudStart): Promise<Transport> {
-  const agent = start.agent === undefined ? undefined : "ref" in start.agent ? await agentRef(client, start.agent.ref) : await publish(client, start.agent.name, start.agent.file);
-  const session = await client.startSession({
-    request_id: randomUUID(),
-    repo: start.repo,
-    task: start.task,
-    ...(agent === undefined ? {} : { agent }),
-    ...(start.baseBranch === undefined ? {} : { base_branch: start.baseBranch }),
-    ...(start.model === undefined ? {} : { model: start.model }),
-    ...(start.budgetUsd === undefined ? {} : { budget_usd: start.budgetUsd }),
-    ...(start.metadata === undefined ? {} : { metadata: { ...start.metadata } }),
-  });
+  const session = start.deployment !== undefined
+    ? await client.startDeploymentSession(start.deployment, {
+        request_id: randomUUID(),
+        task: start.task,
+        ...(start.repo === undefined ? {} : { repo: start.repo }),
+        ...(start.baseBranch === undefined ? {} : { base_branch: start.baseBranch }),
+        ...(start.budgetUsd === undefined ? {} : { budget_usd: start.budgetUsd }),
+        ...(start.metadata === undefined ? {} : { metadata: { ...start.metadata } }),
+        ...(start.subject === undefined ? {} : { subject: { ...start.subject } }),
+      })
+    : await (async () => {
+        const agent = start.agent === undefined ? undefined : "ref" in start.agent ? await agentRef(client, start.agent.ref) : await publish(client, start.agent.name, start.agent.file);
+        return client.startSession({
+          request_id: randomUUID(),
+          task: start.task,
+          ...(start.repo === undefined ? {} : { repo: start.repo }),
+          ...(agent === undefined ? {} : { agent }),
+          ...(start.baseBranch === undefined ? {} : { base_branch: start.baseBranch }),
+          ...(start.model === undefined ? {} : { model: start.model }),
+          ...(start.budgetUsd === undefined ? {} : { budget_usd: start.budgetUsd }),
+          ...(start.metadata === undefined ? {} : { metadata: { ...start.metadata } }),
+        });
+      })();
   const stop = new AbortController();
   /** The stream ended on its own: the session's end, or reconnects that ran out. */
   let streamEnded = false;

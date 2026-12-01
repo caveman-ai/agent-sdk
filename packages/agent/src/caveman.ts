@@ -28,13 +28,15 @@ export interface CavemanOptions {
 }
 
 export interface SessionOptions extends AskHandlers {
-  /** An agent file's name (`.caveman/agents/<name>.md` here; a published agent's name or id on Cloud), or an agent defined in code. */
-  readonly agent: string | AgentDefinition;
+  /** An agent file's name (`.caveman/agents/<name>.md` here; a published agent's name or id on Cloud), or an agent defined in code. Required locally; on Cloud, omit when starting a session through `deployment`. */
+  readonly agent?: string | AgentDefinition;
+  /** Cloud: a live deployment's name or id. Runs its live revision and settings without publishing an agent first. */
+  readonly deployment?: string;
   /** The first message. */
   readonly task: string;
   /** This machine: the directory it works in. Default the current one. */
   readonly cwd?: string;
-  /** Cloud: the repository its computer checks out, `owner/name`. */
+  /** Cloud: optional repository its computer checks out, `owner/name`. Omit for pooled (`computer: none`) agents. */
   readonly repo?: string;
   readonly baseBranch?: string;
   /** A class (`fast`, `base`, `frontier`, `auto`) or a model id; wins over the agent's. */
@@ -50,6 +52,8 @@ export interface SessionOptions extends AskHandlers {
   readonly tools?: ReadonlyArray<Tool<unknown>>;
   /** Cloud: up to 16 keys kept on the session. */
   readonly metadata?: Readonly<Record<string, string>>;
+  /** Cloud: subject bindings for a deployment's templated drive mounts. */
+  readonly subject?: Readonly<Record<string, string>>;
 }
 
 /** What `run()` checks after each attempt: a shell command (this machine), or a function. */
@@ -140,6 +144,9 @@ export class Caveman {
     if (typeof options.check === "string" && this.host === "cloud") {
       throw new CavemanError("check_unsupported", "A command check runs on this machine; on Cloud pass a function, or use an automation's checks.");
     }
+    if (options.deployment !== undefined && (options.escalate?.length ?? 0) > 0) {
+      throw new CavemanError("usage", "A deployment chooses its own model; omit escalate when passing deployment.");
+    }
     const ladder = [options.model, ...(options.escalate ?? [])];
     const attempts: Array<Attempt> = [];
     let usage = ZERO_USAGE;
@@ -184,24 +191,50 @@ export class Caveman {
   }
 
   private async start(options: SessionOptions, once: boolean): Promise<Session> {
-    const inline = typeof options.agent === "string" ? undefined : options.agent;
+    const inline = options.agent === undefined || typeof options.agent === "string" ? undefined : options.agent;
     const handlers: AskHandlers = {
       tools: [...(inline === undefined ? [] : handlersOf(inline)), ...(options.tools ?? [])],
       ...(options.canUseTool === undefined ? {} : { canUseTool: options.canUseTool }),
       ...(options.onQuestion === undefined ? {} : { onQuestion: options.onQuestion }),
     };
     if (this.cloud !== undefined) {
-      if (options.repo === undefined) throw new CavemanError("repo_required", "A Cloud session needs repo: \"owner/name\" (its computer checks it out).");
+      if (options.deployment !== undefined && options.agent !== undefined) {
+        throw new CavemanError("usage", "Pass either deployment or agent for a Cloud session, not both.");
+      }
+      if (options.deployment === undefined && options.agent === undefined) {
+        throw new CavemanError("agent_required", "A Cloud session needs either deployment or agent.");
+      }
+      if (options.deployment !== undefined && options.model !== undefined) {
+        throw new CavemanError("usage", "A deployment chooses its own model; omit model when passing deployment.");
+      }
+      if (options.subject !== undefined && options.deployment === undefined) {
+        throw new CavemanError("usage", "subject bindings only apply when running a deployment.");
+      }
       const transport = await startCloud(this.cloud, {
-        agent: inline === undefined ? { ref: options.agent as string } : { name: inline.name ?? "agent", file: agentFileText(inline) },
-        repo: options.repo,
+        ...(options.deployment === undefined ? {} : { deployment: options.deployment }),
+        agent: options.agent === undefined
+          ? undefined
+          : inline === undefined
+            ? { ref: options.agent as string }
+            : { name: inline.name ?? "agent", file: agentFileText(inline) },
+        ...(options.repo === undefined ? {} : { repo: options.repo }),
         task: options.task,
         ...(options.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
         ...(options.model === undefined ? {} : { model: options.model }),
         ...(options.budget?.usd === undefined ? {} : { budgetUsd: options.budget.usd }),
         ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+        ...(options.subject === undefined ? {} : { subject: options.subject }),
       });
       return new Session(transport, handlers, { once });
+    }
+    if (options.deployment !== undefined) {
+      throw new CavemanError("usage", "A deployment runs on Caveman Cloud; pass apiKey, or pass agent to run locally.");
+    }
+    if (options.subject !== undefined) {
+      throw new CavemanError("usage", "subject bindings only apply when running a deployment on Caveman Cloud.");
+    }
+    if (options.agent === undefined) {
+      throw new CavemanError("agent_required", "A local session needs agent.");
     }
     const transport = startLocal(
       {
