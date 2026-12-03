@@ -6,38 +6,21 @@ Requires Node.js 22.19.0 or newer.
 This repository is in development. Registry installation depends on the release
 being published; use the checkout instructions below until then.
 
-## From a checkout
+## First run
 
-Build the SDK and initializer from the repository root:
+For a working first turn with the released Agent SDK, follow [the in-process quickstart](../../docs/quickstart.mdx). The npm initializer at 0.1.0 generates an older project and does not accept `--template`.
 
-```bash
-npm ci
-npm run build
-sdk_checkout="$PWD"
-node packages/create-caveman-agent/dist/index.js ../my-agent --provider anthropic --no-install
-cd ../my-agent
-npm install "$sdk_checkout/packages/agent"
-export ANTHROPIC_API_KEY="<your-api-key>"
-npm run doctor
-npm run ticket -- tickets/refund-request.md
-```
+## Inspect a starter from a checkout
 
-The local install uses the built SDK; it does not require a published version.
-
-## From npm after release
+Build the initializer from the repository root. These commands generate project files without installing dependencies or calling a provider:
 
 ```bash
-npm create @caveman-ai/agent@latest my-agent -- --provider anthropic
-cd my-agent
-export ANTHROPIC_API_KEY="<your-api-key>"
-npm run doctor
-npm run ticket -- tickets/refund-request.md
+pnpm install --frozen-lockfile
+pnpm --filter @caveman-ai/create-agent build
+node packages/create-agent/dist/index.js ../my-agent --template support-bot --provider anthropic --no-install
 ```
 
-The initializer installs dependencies by default. It creates the project only
-after installation succeeds, and cleans up its temporary files on failure.
-Existing directories and symlinks are refused. Credentials are never saved by
-the initializer or passed to dependency installation.
+The generated starters currently invoke a `caveman-agent` executable that the 1.0.0 npm package does not supply. Generating a project does not make its `doctor`, `dev` or `build` scripts runnable with that release.
 
 ## Choose a starter
 
@@ -47,7 +30,7 @@ the initializer or passed to dependency installation.
 | `background-agent` | Serve coding sessions with durable journals | `npm run dev` |
 
 ```bash
-npm create @caveman-ai/agent@latest my-agent -- --template background-agent --provider openai
+node packages/create-agent/dist/index.js ../my-agent --template background-agent --provider openai --no-install
 ```
 
 The background template needs `CAVE_SERVE_TOKEN` as well as a provider key.
