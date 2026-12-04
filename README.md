@@ -73,6 +73,9 @@ Requires **Node.js 22+** and one provider API key (`ANTHROPIC_API_KEY` or `OPENA
 npm install @caveman-ai/agent
 ```
 
+**Installing from npm?** Follow the [1.0.0 first-turn example](./docs/quickstart.mdx). It passes a model object and stream. The string-model examples below run from this source checkout.
+
+
 ### 1. Define an agent and run it in-process (zero daemon, no account)
 
 ```ts
@@ -173,7 +176,7 @@ try {
 }
 ```
 
-Run the exact same agent definition on Caveman Cloud by passing your API key to `new Caveman({ apiKey: process.env.CAVEMAN_API_KEY })`, or scaffold a new project with `npm create @caveman-ai/agent`.
+Run the exact same agent definition on Caveman Cloud by passing your API key to `new Caveman({ apiKey: process.env.CAVEMAN_API_KEY })`.
 
 ---
 

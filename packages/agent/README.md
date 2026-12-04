@@ -12,6 +12,9 @@ The open-source TypeScript Agent SDK built on **Caveman Harness v4** (Apache-2.0
 npm install @caveman-ai/agent
 ```
 
+**Installing from npm?** Follow the [1.0.0 first-turn example](../../docs/quickstart.mdx). It passes a model object and stream. The string-model examples below run from this source checkout.
+
+
 ## In-process quickstart (zero daemon, no account)
 
 ```ts
