@@ -40,7 +40,7 @@ Looking for something else in Caveman?
 
 Most agent frameworks wrap an LLM `while` loop and leave tool-surface design, prompt-cache economics, human-in-the-loop approvals, and evaluation to you.
 
-Caveman lets exact-pinned **Pi** own the model wire and turn loop, and layers the open-source **Harness v4** engine and production SDK directly on top:
+Caveman lets exact-pinned **[Pi](https://github.com/earendil-works/pi)** (by Mario Zechner and Earendil Works) own the model wire and turn loop, and layers the open-source **Harness v4** engine and production SDK directly on top:
 
 - **Model-native tool surfaces.** `appLoadoutFor(model)` gives GPT on Responses API Codex's `exec` QuickJS code-mode surface (`exec_command`, `apply_patch`, `write_stdin`, `wait`, `view_image`), gives Claude the 5-tool compact surface (`read` without line-number bloat, `bash`, `wait`, fuzzy `edit`, `write`, parallel calls), and strips all coding tools and prompts for general agents (`computer: "none"` / `app-general`).
 - **QuickJS code-mode MCP (`with_mcp`).** MCP tools run inside a sandboxed QuickJS WASM cell with 1-line tool signatures and `ask()` fan-out — loaded only when MCP servers are attached, avoiding context bloat when idle.
@@ -244,9 +244,19 @@ pnpm build
 pnpm test
 ```
 
+## Acknowledgments
+
+Caveman Agent SDK and Caveman Harness build gratefully on open-source foundations from generous maintainers:
+
+- **[Pi](https://github.com/earendil-works/pi)** (Mario Zechner & Earendil Works, MIT) — powers the model wire, turn loop, MCP plumbing, and code-mode worker inside `@caveman-ai/harness`.
+- **[quickjs-wasi](https://github.com/vercel-labs/quickjs-wasi)** (Vercel Labs, MIT) — provides the QuickJS-NG WebAssembly runtime used for sandboxed code-mode and `with_mcp` cells.
+- **[TypeBox](https://github.com/sinclairzx81/typebox)** (Haydn Paterson, MIT) — provides JSON Schema tool typing and validation.
+
+Full copyright and MIT license notices travel with source and bundled npm distributions in [`NOTICE`](./NOTICE) and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
+
 ## License
 
-Apache-2.0 (with `@caveman-ai/protocol`, `@caveman-ai/evals`, and `caveman-evals` under MIT). See [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE).
+Apache-2.0 (with `@caveman-ai/protocol`, `@caveman-ai/evals`, and `caveman-evals` under MIT). See [`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE), and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
 
 ---
 
