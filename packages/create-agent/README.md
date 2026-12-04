@@ -10,6 +10,20 @@ being published; use the checkout instructions below until then.
 
 For a working first turn with the released Agent SDK, follow [the in-process quickstart](../../docs/quickstart.mdx). The npm initializer at 0.1.0 generates an older project and does not accept `--template`.
 
+### If a 0.1.0 project reports EISDIR
+
+If `npm run doctor` reports `FAIL project EISDIR: illegal operation on a directory, read`, open the generated `src/run.ts`. Its `new URL("..", import.meta.url)` points to the project directory. The 0.1.0 source graph tries to read that directory as a file.
+
+Keep the existing `fileURLToPath` import, add the following import, and replace the `rootDir` declaration:
+
+```ts
+import { dirname } from "node:path";
+
+const rootDir = dirname(dirname(fileURLToPath(import.meta.url)));
+```
+
+Run `npm run typecheck` and `npm run doctor` again. The **project** check should pass. A fresh project has no build lock, so `npm run check` still reports `cave_build_lock_missing`. Review the generated evals and their cost before approving a build.
+
 ## Inspect a starter from a checkout
 
 Build the initializer from the repository root. These commands generate project files without installing dependencies or calling a provider:
