@@ -271,7 +271,8 @@ export class JsonlThreadStore implements ThreadStore {
   private withThreadLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(threadId) ?? Promise.resolve();
     const run = prev.then(fn, fn);
-    const cleanup = run.finally(() => {
+    // Lock bookkeeping must not create a second, unobserved rejection.
+    const cleanup = run.then(() => undefined, () => undefined).finally(() => {
       if (this.locks.get(threadId) === cleanup) this.locks.delete(threadId);
     });
     this.locks.set(threadId, cleanup);
@@ -444,11 +445,20 @@ export class JsonlThreadStore implements ThreadStore {
         await this.writeEventsAtomic(threadId, entry.events);
         entry.needsRepair = false;
       }
+      await mkdir(this.threadDir(threadId), { recursive: true });
+      try {
+        await appendFile(this.eventsPath(threadId), JSON.stringify(event) + "\n", { mode: 0o600 });
+      } catch (error) {
+        // A failed append may have written a partial record. Restore the known
+        // durable prefix before the next attempt instead of concatenating JSON.
+        entry.needsRepair = true;
+        throw error;
+      }
+      // Publish to the cache only after persistence succeeds. Otherwise a retry
+      // of a failed write is mistaken for an already-durable duplicate.
       entry.events.push(event);
       entry.events.sort((a, b) => a.seq - b.seq);
       entry.thread = { ...entry.thread, updatedAt: new Date().toISOString() };
-      await mkdir(this.threadDir(threadId), { recursive: true });
-      await appendFile(this.eventsPath(threadId), JSON.stringify(event) + "\n", { mode: 0o600 });
       await this.writeMetaAtomic(entry.thread);
       this.touchCache(threadId, entry);
     });
