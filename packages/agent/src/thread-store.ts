@@ -4,7 +4,7 @@
  * and strict exclusion of ephemeral streaming delta events from durable journals.
  */
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { isEphemeralEvent, type InteractionMode, type SessionEvent } from "./types.ts";
 
@@ -271,7 +271,8 @@ export class JsonlThreadStore implements ThreadStore {
   private withThreadLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(threadId) ?? Promise.resolve();
     const run = prev.then(fn, fn);
-    const cleanup = run.finally(() => {
+    // Lock bookkeeping must not create a second, unobserved rejection.
+    const cleanup = run.then(() => undefined, () => undefined).finally(() => {
       if (this.locks.get(threadId) === cleanup) this.locks.delete(threadId);
     });
     this.locks.set(threadId, cleanup);
@@ -359,8 +360,10 @@ export class JsonlThreadStore implements ThreadStore {
         }
       }
       events.sort((a, b) => a.seq - b.seq);
-    } catch {
-      // No events yet.
+    } catch (error) {
+      // Only a missing journal is empty. Never cache unreadable history as an
+      // empty repair source: a later retry must reload the actual journal.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     const entry = { thread, events, needsRepair };
     this.touchCache(threadId, entry);
@@ -444,11 +447,31 @@ export class JsonlThreadStore implements ThreadStore {
         await this.writeEventsAtomic(threadId, entry.events);
         entry.needsRepair = false;
       }
+      await mkdir(this.threadDir(threadId), { recursive: true });
+      const path = this.eventsPath(threadId);
+      const beforeSize = await stat(path).then((info) => info.size, (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return 0;
+        throw error;
+      });
+      try {
+        await appendFile(path, JSON.stringify(event) + "\n", { mode: 0o600 });
+      } catch (error) {
+        // Roll back only this append's tail while holding the thread lock.
+        // Truncation needs no second copy of history on a nearly full disk.
+        try {
+          await truncate(path, beforeSize);
+        } catch {
+          // If rollback is unavailable, retain the known durable prefix for
+          // the existing repair path before another append can be attempted.
+          entry.needsRepair = true;
+        }
+        throw error;
+      }
+      // Publish to the cache only after persistence succeeds. Otherwise a retry
+      // of a failed write is mistaken for an already-durable duplicate.
       entry.events.push(event);
       entry.events.sort((a, b) => a.seq - b.seq);
       entry.thread = { ...entry.thread, updatedAt: new Date().toISOString() };
-      await mkdir(this.threadDir(threadId), { recursive: true });
-      await appendFile(this.eventsPath(threadId), JSON.stringify(event) + "\n", { mode: 0o600 });
       await this.writeMetaAtomic(entry.thread);
       this.touchCache(threadId, entry);
     });
