@@ -148,3 +148,157 @@ export interface UseSessionResult {
 }
 
 export declare function useSession(options: UseSessionOptions): UseSessionResult;
+
+export type ThreadPhase =
+  | "idle"
+  | "sending"
+  | "working"
+  | "awaiting_approval"
+  | "awaiting_input"
+  | "awaiting_plan"
+  | "stopping"
+  | "stuck_stopping"
+  | "error";
+
+export interface ThreadMessage {
+  readonly id: string;
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly thinking?: string;
+  readonly createdAt?: string;
+  readonly turnId?: string;
+  readonly inputId?: string;
+  readonly optimistic?: boolean;
+}
+
+export interface ThreadWorkGroup {
+  readonly id: string;
+  readonly name: string;
+  readonly input: unknown;
+  readonly status: "running" | "completed" | "failed";
+  readonly output: string;
+  readonly isError: boolean;
+  readonly turnId?: string;
+  readonly startedAt?: string;
+  readonly completedAt?: string;
+}
+
+export interface ThreadTasksState {
+  readonly explanation?: string;
+  readonly steps: ReadonlyArray<{ readonly step: string; readonly status: "pending" | "in_progress" | "completed" }>;
+  readonly done: number;
+  readonly total: number;
+}
+
+export interface ThreadProposedPlan {
+  readonly planId: string;
+  readonly title?: string;
+  readonly plan: string;
+  readonly status: "pending" | "approved" | "revising" | "implementing" | "rejected";
+}
+
+export interface ThreadQueuedItem {
+  readonly inputId: string;
+  readonly text: string;
+  readonly mode: "follow_up" | "steer";
+  readonly createdAt?: string;
+}
+
+export interface ThreadViewState {
+  readonly thread: Record<string, any> | null;
+  readonly capabilities: Record<string, boolean> | null;
+  readonly status: "connecting" | "idle" | "running" | "error";
+  readonly phase: ThreadPhase;
+  readonly hasMoreBefore: boolean;
+  readonly oldestSeq: number | null;
+  readonly newestSeq: number | null;
+  readonly messages: readonly ThreadMessage[];
+  readonly streamingText: string;
+  readonly streamingThinking: string;
+  readonly workGroups: readonly ThreadWorkGroup[];
+  readonly pendingApproval: Record<string, any> | null;
+  readonly pendingQuestions: Record<string, any> | null;
+  readonly proposedPlan: ThreadProposedPlan | null;
+  readonly tasks: ThreadTasksState;
+  readonly subagents: readonly Record<string, any>[];
+  readonly checkpoints: readonly Record<string, any>[];
+  readonly queue: readonly ThreadQueuedItem[];
+  readonly usage: {
+    readonly input_tokens: number;
+    readonly output_tokens: number;
+    readonly cache_read_tokens: number;
+    readonly cost_usd: number;
+  };
+  readonly error: { readonly code: string; readonly message: string } | null;
+}
+
+export declare const THREAD_INITIAL_STATE: ThreadViewState;
+export declare function hydrateThreadSnapshot(snapshot: Record<string, any>): ThreadViewState;
+export declare function prependThreadHistory(current: ThreadViewState, page: Record<string, any>): ThreadViewState;
+export declare function reduceThreadEvent(prev: ThreadViewState, event: { readonly type: string; readonly seq?: number; readonly created_at?: string; readonly data?: any }): ThreadViewState;
+
+export interface UseThreadOptions {
+  readonly api: string;
+  readonly threadId: string;
+  readonly tail?: number;
+}
+
+export interface UseThreadResult extends ThreadViewState {
+  readonly loadingOlder: boolean;
+  loadOlder(limit?: number): Promise<void>;
+  send(text: string, options?: { readonly mode?: "follow_up" | "steer"; readonly model?: string; readonly interactionMode?: "default" | "plan" }): Promise<any>;
+  steer(text: string, options?: { readonly model?: string }): Promise<any>;
+  interrupt(): Promise<any>;
+  forceStop(): Promise<any>;
+  approve(askId: string, decision: "allow" | "deny", message?: string): Promise<any>;
+  answerQuestion(askId: string, text: string, answers?: Record<string, string | readonly string[]>): Promise<any>;
+  decidePlan(planId: string, decision: "approve" | "revise" | "reject", feedback?: string): Promise<any>;
+  createCheckpoint(label?: string): Promise<any>;
+  rollback(checkpointId: string): Promise<any>;
+  fork(options?: { readonly upToSeq?: number; readonly title?: string }): Promise<any>;
+  editQueued(inputId: string, text: string): Promise<any>;
+  removeQueued(inputId: string): Promise<any>;
+}
+
+export declare function useThread(options: UseThreadOptions): UseThreadResult;
+
+export interface UseModelSelectionOptions {
+  readonly provider?: string;
+  readonly threadId?: string;
+  readonly models?: ReadonlyArray<{ readonly id: string; readonly label?: string; readonly options?: ReadonlyArray<any> }>;
+  readonly defaultModel?: string;
+  readonly storageKey?: string;
+  readonly maxThreads?: number;
+}
+
+export interface UseModelSelectionResult {
+  readonly model: string;
+  readonly options: Readonly<Record<string, string | boolean>>;
+  readonly descriptor: Record<string, any> | null;
+  setModel(model: string): void;
+  setOption(key: string, value: string | boolean): void;
+}
+
+export declare function useModelSelection(options?: UseModelSelectionOptions): UseModelSelectionResult;
+
+export declare function useStickyScroll(
+  dependency: unknown,
+  options?: { readonly thresholdPx?: number },
+): {
+  readonly containerRef: { current: HTMLElement | null };
+  readonly isPinned: boolean;
+  scrollToBottom(): void;
+};
+
+export declare function useQuestionHotkeys(options: {
+  readonly active: boolean;
+  readonly optionCount: number;
+  readonly onSelect?: (index: number) => void;
+  readonly onSubmit?: (index: number) => void;
+  readonly autoAdvanceMs?: number;
+}): void;
+
+export declare function useTypeToFocus(options: {
+  readonly targetRef: { current: HTMLElement | null };
+  readonly enabled?: boolean;
+}): void;

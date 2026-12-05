@@ -5,16 +5,41 @@
  */
 export { HarnessSession, isCompactionSummary, portableMessages } from "./session.ts";
 export type { CallInfo, HarnessSessionOptions, NestedCall, SessionEvent, SessionHooks, TurnOptions, TurnOutcome, TurnUsage } from "./session.ts";
+export { createPlanningTools } from "./tools/planning.ts";
+export type {
+  PlanStep,
+  PlanStepStatus,
+  PlanUpdateInput,
+  PlanningHooks,
+  ProposedPlanInput,
+  SubagentRequest,
+  SubagentResult,
+  UserQuestion,
+  UserQuestionAnswer,
+  UserQuestionOption,
+} from "./tools/planning.ts";
 export { createCloudGateProvider, createGateHook, createMemoryGateProvider } from "./gate.ts";
 export type { CloudGateProviderOptions, GateConfig, GateDecision, GateProvider, GateRequest, GateRisk, GateRule, GateStatus, GateTerminalStatus } from "./gate.ts";
 export { APP_CLAUDE_LOADOUT, APP_CODE_LOADOUT, APP_GENERAL_LOADOUT, APP_GPT_LOADOUT, appLoadoutFor, appLoadouts, usesExecSurface } from "./app-loadouts.ts";
 export { normalizeLoadout, loadoutHash, type Loadout } from "./loadout.ts";
 export { LocalEnv, type LocalEnvOptions } from "./env/local.ts";
+/** An isolated git worktree ExecEnv with non-destructive checkpoints and deterministic rollback. */
+export { WorktreeEnv, type WorktreeCheckpoint, type WorktreeEnvOptions } from "./env/worktree.ts";
 /** A running container through `docker exec` (benchmarks: the connector suite's no-network task containers). */
 export { DockerEnv, type DockerEnvOptions } from "./env/docker.ts";
 /** A Caveman sandbox through the public sandbox API (`@caveman-ai/sdk/sandboxes`): Cloud's tier linux. */
 export { SandboxEnv, type SandboxEnvOptions, type SandboxEvent } from "./env/sandbox.ts";
 export type { DirEntry, ExecEnv, ExecOptions, ExecResult, FileStat, ReadRange } from "./env/types.ts";
+export {
+  createParetoRouter,
+  type ModelTier,
+  type ParetoCandidate,
+  type ParetoDecision,
+  type ParetoRouteInput,
+  type ParetoRouter,
+  type ParetoRouterOptions,
+  type RemoteRouteScorer,
+} from "./router.ts";
 export { connectMcp, mcpContent, mcpDirectTools, type ConnectMcpOptions, type McpServerConfig, type McpSession, type McpToolHandle } from "./mcp.ts";
 export { EFFORTS, type Effort } from "./models.ts";
 import { resolveModel, type ModelOptions } from "./models.ts";

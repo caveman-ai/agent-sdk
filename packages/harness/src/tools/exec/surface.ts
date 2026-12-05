@@ -300,16 +300,20 @@ export function execSurface(context: ToolBuildContext): { tools: AnyTool[]; disp
     .map((name) => ({ ...nestedSpecs[name], description: nestedConfigs[name]!.description ?? nestedSpecs[name].description }));
 
   const mcpByName = new Map((context.mcp ?? []).map((handle) => [`mcp__${handle.qualified}`, { server: handle.server, tool: handle.name }]));
-  const start = (code: string, pragma: boolean, callId: string): Cell => {
+  const start = (code: string, pragma: boolean, callId: string, onLiveText?: (chunk: string) => void): Cell => {
     const live = [...cells.values()].filter((cell) => cell.result === undefined).length;
     if (live >= limits.max_cells) throw new Error(`exec: ${live} cells are still running; wait on one with terminate: true first`);
     const cell = new Cell(nextCell++, code, pragma);
+    const pushItem = (item: CodemodeOutputItem) => {
+      cell.items.push(item);
+      if (item.type === "text" && item.text !== "") onLiveText?.(item.text);
+    };
     const sandbox = new CellSandbox({
       timeoutMs: limits.cell_timeout_s * 1000,
       tools: hookTools([...nestedTools(shared, nestedConfigs, cell.ledger, nestedSpecs), ...mcpNestedTools(context.mcp ?? [], cell.ledger)],
         context.nested, callId, (name) => mcpByName.get(name)),
       globals: [
-        { name: "notify", execute: (value) => { cell.items.push({ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) ?? String(value) }); return null; } },
+        { name: "notify", execute: (value) => { pushItem({ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) ?? String(value) }); return null; } },
         { name: "yield_control", execute: () => { cell.requestYield(); return null; } },
         ...(limits.aliases ? [{ name: "__read", execute: (value: unknown) => readForScript(env, value) }] : []),
         { name: "__sleep", execute: (ms, { signal }) => new Promise<null>((resolve) => {
@@ -317,7 +321,7 @@ export function execSurface(context: ToolBuildContext): { tools: AnyTool[]; disp
           signal.addEventListener("abort", () => { clearTimeout(timer); resolve(null); }, { once: true });
         }) },
       ],
-    }, (item) => cell.items.push(item));
+    }, pushItem);
     const prelude = limits.aliases ? PRELUDE.replace("return await (async () => {", `${ALIASES}return await (async () => {`) : PRELUDE;
     const source = `${prelude}${pragma ? "\n" : ""}${code}\n})();`;
     cell.done = sandbox.execute(source, { store: { ...store }, signal: cell.abort.signal }).then((result) => {
@@ -436,11 +440,26 @@ export function execSurface(context: ToolBuildContext): { tools: AnyTool[]; disp
       const input = raw.input ?? raw.code ?? raw.source ?? raw.script;
       return { input: typeof input === "string" ? input : "" };
     },
-    async execute(id, raw, signal) {
+    async execute(id, raw, signal, onUpdate) {
       const params = raw as { input: string };
       const parsed = parseExecSource(params.input);
       const began = performance.now();
-      const cell = start(parsed.code, params.input.trimStart().startsWith("// @exec:"), id);
+      let streamed = "";
+      const cell = start(
+        parsed.code,
+        params.input.trimStart().startsWith("// @exec:"),
+        id,
+        onUpdate === undefined
+          ? undefined
+          : (chunk) => {
+            streamed += chunk;
+            if (streamed.length > 64_000) streamed = streamed.slice(-64_000);
+            onUpdate({
+              content: [{ type: "text", text: streamed }],
+              details: { truncated: false, streaming: true, delta: chunk },
+            });
+          },
+      );
       const onAbort = () => cell.abort.abort();
       signal?.addEventListener("abort", onAbort, { once: true });
       void cell.done.finally(() => signal?.removeEventListener("abort", onAbort));
