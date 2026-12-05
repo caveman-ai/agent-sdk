@@ -48,7 +48,8 @@ function text(value, x, y, size, { font = 0, weight = 500, fill = colors.ink, an
     cursor += p.xAdvance * scale + tracking;
     return path;
   });
-  return `<g fill="${fill}" aria-label="${value}">${paths.join('')}</g>`;
+  const label = value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
+  return `<g fill="${fill}" aria-label="${label}">${paths.join('')}</g>`;
 }
 
 // Each cuboid shares one projection, so blocks, belts, and gates line up.

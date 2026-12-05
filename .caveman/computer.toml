@@ -4,4 +4,4 @@ run = ["corepack pnpm install --frozen-lockfile"]
 
 # The banner caches checksum-pinned website fonts; font files are never redistributed.
 [network]
-allow = ["caveman.so"]
+allow = ["caveman.so", "registry.npmjs.org"]
