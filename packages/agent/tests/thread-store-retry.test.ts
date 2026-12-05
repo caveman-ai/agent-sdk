@@ -68,3 +68,70 @@ test("JSONL store removes a partial failed append before retrying", async (t) =>
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+
+test("JSONL store preserves cold history after journal access recovers", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-jsonl-access-"));
+  const read = fs.readFile;
+  const append = fs.appendFile;
+  try {
+    const initial = new JsonlThreadStore({ dir });
+    await initial.createThread({ id: "retry" });
+    await initial.appendEvent("retry", event(1));
+    const logPath = join(dir, "retry", "events.jsonl");
+    const failure = Object.assign(new Error("journal inaccessible"), { code: "EACCES" });
+    t.mock.method(fs, "readFile", async (...args: Parameters<typeof fs.readFile>) => {
+      if (args[0] === logPath) throw failure;
+      return read(...args);
+    });
+    t.mock.method(fs, "appendFile", async (...args: Parameters<typeof fs.appendFile>) => {
+      if (args[0] === logPath) throw failure;
+      return append(...args);
+    });
+    syncBuiltinESMExports();
+    const cold = new JsonlThreadStore({ dir });
+    await assert.rejects(cold.appendEvent("retry", event(2)), { code: "EACCES" });
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await cold.appendEvent("retry", event(2));
+    assert.deepEqual(await new JsonlThreadStore({ dir }).getEventsAfter("retry", 0), [event(1), event(2)]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+for (const partial of [false, true]) {
+  test(`JSONL retry needs no duplicate journal space (partial=${partial})`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-jsonl-space-"));
+    const append = fs.appendFile;
+    const write = fs.writeFile;
+    try {
+      const store = new JsonlThreadStore({ dir });
+      await store.createThread({ id: "retry" });
+      await store.appendEvent("retry", event(1));
+      const logPath = join(dir, "retry", "events.jsonl");
+      const failure = Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      const mock = t.mock.method(fs, "appendFile", async (...args: Parameters<typeof fs.appendFile>) => {
+        if (args[0] !== logPath) return append(...args);
+        if (partial) await append(logPath, String(args[1]).slice(0, 13), args[2]);
+        throw failure;
+      });
+      syncBuiltinESMExports();
+      await assert.rejects(store.appendEvent("retry", event(2)), { code: "ENOSPC" });
+      mock.mock.restore();
+      t.mock.method(fs, "writeFile", async (...args: Parameters<typeof fs.writeFile>) => {
+        if (String(args[0]).startsWith(logPath + ".")) throw failure;
+        return write(...args);
+      });
+      syncBuiltinESMExports();
+      await store.appendEvent("retry", event(2));
+      assert.deepEqual(await new JsonlThreadStore({ dir }).getEventsAfter("retry", 0), [event(1), event(2)]);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
