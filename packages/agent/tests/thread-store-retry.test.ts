@@ -135,3 +135,52 @@ for (const partial of [false, true]) {
     }
   });
 }
+
+
+test("JSONL repair survives cache churn while a failed append is pending", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-jsonl-churn-"));
+  const append = fs.appendFile;
+  const truncate = fs.truncate;
+  let release!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const resume = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    const store = new JsonlThreadStore({ dir, maxCachedThreads: 4 });
+    await store.createThread({ id: "retry" });
+    await store.appendEvent("retry", event(1));
+    const logPath = join(dir, "retry", "events.jsonl");
+    const failure = Object.assign(new Error("partial write and rollback unavailable"), { code: "EIO" });
+    t.mock.method(fs, "appendFile", async (...args: Parameters<typeof fs.appendFile>) => {
+      if (args[0] !== logPath) return append(...args);
+      entered();
+      await resume;
+      await append(logPath, String(args[1]).slice(0, 13), args[2]);
+      throw failure;
+    });
+    t.mock.method(fs, "truncate", async (...args: Parameters<typeof fs.truncate>) => {
+      if (args[0] === logPath) throw failure;
+      return truncate(...args);
+    });
+    syncBuiltinESMExports();
+    const rejected = assert.rejects(store.appendEvent("retry", event(2)), { code: "EIO" });
+    await started;
+    // Force LRU churn, then read a clean snapshot while the append is paused.
+    for (let i = 0; i < 8; i++) await store.createThread({ id: `other-${i}` });
+    const concurrentRead = store.getEventsAfter("retry", 0);
+    // Let a non-serialized reader capture the clean pre-write snapshot.
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    release();
+    await rejected;
+    assert.deepEqual(await concurrentRead, [event(1)]);
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await store.appendEvent("retry", event(2));
+    assert.deepEqual(await new JsonlThreadStore({ dir }).getEventsAfter("retry", 0), [event(1), event(2)]);
+  } finally {
+    release();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -320,7 +320,13 @@ export class JsonlThreadStore implements ThreadStore {
     await rename(tmp, target);
   }
 
-  private async load(threadId: string): Promise<{ thread: ThreadRecord; events: SessionEvent[]; needsRepair: boolean } | undefined> {
+  private load(threadId: string): Promise<{ thread: ThreadRecord; events: SessionEvent[]; needsRepair: boolean } | undefined> {
+    // A reader must not cache a clean snapshot while an append can still leave
+    // a torn tail. Share the writer lock, including after LRU eviction.
+    return this.withThreadLock(threadId, () => this.loadUnlocked(threadId));
+  }
+
+  private async loadUnlocked(threadId: string): Promise<{ thread: ThreadRecord; events: SessionEvent[]; needsRepair: boolean } | undefined> {
     assertSafeThreadId(threadId);
     const cached = this.cache.get(threadId);
     if (cached) {
@@ -439,7 +445,7 @@ export class JsonlThreadStore implements ThreadStore {
   async appendEvent(threadId: string, event: SessionEvent): Promise<void> {
     if (isEphemeralEvent(event)) return;
     await this.withThreadLock(threadId, async () => {
-      const entry = await this.load(threadId);
+      const entry = await this.loadUnlocked(threadId);
       if (!entry) throw new Error(`Thread not found: ${threadId}`);
       if (entry.events.some((e) => e.seq === event.seq)) return;
       if (entry.needsRepair) {
