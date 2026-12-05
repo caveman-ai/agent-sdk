@@ -54,7 +54,7 @@ test("compileAgentFolder compiles AGENT.md + skills + evals deterministically", 
   }
 });
 
-test("runInProcess drives real Harness v4 HarnessSession end-to-end with custom tool", async () => {
+test("runInProcess drives real Harness HarnessSession end-to-end with custom tool", async () => {
   let toolCalledWith: unknown = null;
   const lookup = tool(
     "lookup_invoice",

@@ -1,0 +1,7 @@
+# Install the pinned SVG renderer and font outliner used by the README banner.
+[setup]
+run = ["corepack pnpm install --frozen-lockfile"]
+
+# The banner caches checksum-pinned website fonts; font files are never redistributed.
+[network]
+allow = ["caveman.so"]

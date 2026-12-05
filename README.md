@@ -1,26 +1,26 @@
 <div align="center">
 
-<a href="https://github.com/caveman-ai/agent-sdk"><img src="docs/assets/banner.png" alt="Caveman / Agent SDK. Why many token when few do trick. The open-source Harness v4 engine and agent SDK. Model-native surfaces, QuickJS code-mode MCP, fail-closed gates, and deterministic evals. Built on Pi. Apache-2.0." width="880"></a>
+<a href="https://github.com/caveman-ai/agent-sdk"><img src="docs/assets/banner.png" alt="Caveman Agent SDK. Build and run AI agents in TypeScript. The same Harness that powers Caveman Code. npm i @caveman-ai/agent." width="880"></a>
 
 # Caveman Agent SDK (`caveman-ai/agent-sdk`)
 
-**The open-source Harness v4 engine and production TypeScript Agent SDK.**<br>
+**The open-source Harness engine and production TypeScript Agent SDK.**<br>
 Build, evaluate, and run AI agents in-process on the exact Apache-2.0 harness that powers Caveman Code — or deploy the same definition to Caveman Cloud. Zero daemon, zero lock-in.
 
 <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111?style=flat-square" alt="Apache-2.0"></a>
 <a href="#quickstart"><img src="https://img.shields.io/badge/node-%3E%3D22-111?style=flat-square" alt="Node >= 22"></a>
-<a href="#harness-v4-engine"><img src="https://img.shields.io/badge/engine-Harness_v4-111?style=flat-square" alt="Harness v4"></a>
+<a href="#harness-engine"><img src="https://img.shields.io/badge/engine-Harness-111?style=flat-square" alt="Harness"></a>
 <a href="#examples"><img src="https://img.shields.io/badge/examples-5_tested_recipes-111?style=flat-square" alt="5 tested recipes"></a>
 
 <table>
 <tr>
-<td align="center" width="33%"><h3>Open-source Harness v4</h3>Model-native tool surfaces (<code>app-gpt</code> Codex exec cells, <code>app-claude</code> compact tools, <code>app-general</code>), QuickJS <code>with_mcp</code> code mode, 270 s cache keepalive, and hashable JSON loadouts</td>
+<td align="center" width="33%"><h3>Open-source Harness</h3>Model-native tool surfaces (<code>app-gpt</code> Codex exec cells, <code>app-claude</code> compact tools, <code>app-general</code>), QuickJS <code>with_mcp</code> code mode, 270 s cache keepalive, and hashable JSON loadouts</td>
 <td align="center" width="33%"><h3>Fail-closed safety &amp; gates</h3>Declarative per-tool <strong>Caveman Gate</strong> approvals, explicit env allowlists (<code>inheritEnv: false</code>), byte-stable <code>AGENT.md</code> SHA-256 builds, and 30 fail-closed graders</td>
 <td align="center" width="33%"><h3>Local first, Cloud native</h3>Run directly in-process with your own Anthropic or OpenAI key, or pass <code>new Caveman({ apiKey })</code> to run the identical definition with durable zero-compute parking</td>
 </tr>
 </table>
 
-**[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Harness v4 engine](#harness-v4-engine) · [Examples](#examples) · [Packages](#packages) · [Documentation](#documentation)**
+**[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Harness engine](#harness-engine) · [Examples](#examples) · [Packages](#packages) · [Documentation](#documentation)**
 
 </div>
 
@@ -40,7 +40,7 @@ Looking for something else in Caveman?
 
 Most agent frameworks wrap an LLM `while` loop and leave tool-surface design, prompt-cache economics, human-in-the-loop approvals, and evaluation to you.
 
-Caveman lets exact-pinned **Pi** own the model wire and turn loop, and layers the open-source **Harness v4** engine and production SDK directly on top:
+Caveman lets exact-pinned **Pi** own the model wire and turn loop, and layers the open-source **Harness** engine and production SDK directly on top:
 
 - **Model-native tool surfaces.** `appLoadoutFor(model)` gives GPT on Responses API Codex's `exec` QuickJS code-mode surface (`exec_command`, `apply_patch`, `write_stdin`, `wait`, `view_image`), gives Claude the 5-tool compact surface (`read` without line-number bloat, `bash`, `wait`, fuzzy `edit`, `write`, parallel calls), and strips all coding tools and prompts for general agents (`computer: "none"` / `app-general`).
 - **QuickJS code-mode MCP (`with_mcp`).** MCP tools run inside a sandboxed QuickJS WASM cell with 1-line tool signatures and `ask()` fan-out — loaded only when MCP servers are attached, avoiding context bloat when idle.
@@ -53,7 +53,7 @@ Caveman lets exact-pinned **Pi** own the model wire and turn loop, and layers th
 
 ## Benchmarks
 
-Every optimization in Harness v4 was kept only when paired benchmarks moved pass rate or $/solve on held-out tasks:
+Every optimization in Harness was kept only when paired benchmarks moved pass rate or $/solve on held-out tasks:
 
 | Measurement | Result | Scope &amp; labels |
 | --- | --- | --- |
@@ -137,9 +137,9 @@ const result = await runInProcess({
 });
 ```
 
-### 3. Drive the Harness v4 engine directly (`@caveman-ai/agent/harness`)
+### 3. Drive the Harness engine directly (`@caveman-ai/agent/harness`)
 
-Build a coding agent or multi-turn session directly on the open-source Harness v4 engine:
+Build a coding agent or multi-turn session directly on the open-source Harness engine:
 
 ```ts
 import { tool } from "@caveman-ai/agent";
@@ -180,7 +180,7 @@ Run the exact same agent definition on Caveman Cloud by passing your API key to 
 
 ---
 
-## Harness v4 engine
+## Harness engine
 
 `@caveman-ai/agent/harness` re-exports [`@caveman-ai/harness`](./packages/harness/README.md) with `toHarnessTool()` included:
 
@@ -203,7 +203,7 @@ Every starter recipe in [`examples/basics/`](./examples/basics/README.md) is a s
 | --- | --- | --- |
 | 01 | [`01-hello-agent.ts`](./examples/basics/01-hello-agent.ts) | `defineAgent()`, `tool()`, and `runInProcess()` with zero boilerplate |
 | 02 | [`02-tools-and-gates.ts`](./examples/basics/02-tools-and-gates.ts) | Fail-closed **Caveman Gate** approval policies (`approve` vs `deny`) on sensitive tools |
-| 03 | [`03-harness-v4-session.ts`](./examples/basics/03-harness-v4-session.ts) | Direct **Harness v4** (`@caveman-ai/agent/harness`): `HarnessSession`, `appLoadoutFor`, `LocalEnv`, `toHarnessTool`, and `beforeCall` hooks |
+| 03 | [`03-harness-session.ts`](./examples/basics/03-harness-session.ts) | Direct **Harness** (`@caveman-ai/agent/harness`): `HarnessSession`, `appLoadoutFor`, `LocalEnv`, `toHarnessTool`, and `beforeCall` hooks |
 | 04 | [`04-deterministic-build.ts`](./examples/basics/04-deterministic-build.ts) | Compiling an agent definition into a byte-stable `AGENT.md` + SHA-256 build manifest |
 | 05 | [`05-evals-and-graders.ts`](./examples/basics/05-evals-and-graders.ts) | Grading agent runs locally with `@caveman-ai/evals` (`contains`, `tool_called`, `cost_threshold`) |
 
@@ -216,7 +216,7 @@ Browse [`examples/README.md`](./examples/README.md) for setup and run commands.
 | Package | License | What it does |
 | --- | --- | --- |
 | [`@caveman-ai/agent`](./packages/agent/README.md) | Apache-2.0 | High-level Agent SDK (`defineAgent`, `tool`, `runInProcess`, `Caveman`, `Session`, `AGENT.md` build compiler, Gates, Sensors) + `@caveman-ai/agent/harness` entrypoint |
-| [`@caveman-ai/harness`](./packages/harness/README.md) | Apache-2.0 | Open-source Harness v4 engine (`HarnessSession`, model-native loadouts, `LocalEnv`, `DockerEnv`, `SandboxEnv`, QuickJS code-mode `exec` + MCP, CLI) |
+| [`@caveman-ai/harness`](./packages/harness/README.md) | Apache-2.0 | Open-source Harness engine (`HarnessSession`, model-native loadouts, `LocalEnv`, `DockerEnv`, `SandboxEnv`, QuickJS code-mode `exec` + MCP, CLI) |
 | [`@caveman-ai/protocol`](./packages/protocol) | MIT | Canonical `SessionEvent`, `UserEvent`, exit codes `0..6`, and JSON schemas (`agent-build.schema.json`, `eval-file.schema.json`, `grader-registry.json`) |
 | [`@caveman-ai/evals`](./packages/evals) | MIT | 30 fail-closed TypeScript graders: deterministic assertions, tool-call checks, BLEU/ROUGE, localization F1, SSRF-pinned webhooks, and bias-guarded LLM judges |
 | `caveman-evals` ([`python/`](./python)) | MIT | Python eval runner and grader parity package |
@@ -231,7 +231,7 @@ Browse [`examples/README.md`](./examples/README.md) for setup and run commands.
 Every doc page lives in [`docs/`](./docs/) and aggregates into `docs.caveman.so/agent`:
 
 - [Overview](./docs/index.mdx) · [Quickstart](./docs/quickstart.mdx)
-- [Harness v4 Reference](./docs/harness.mdx) · [AGENT.md &amp; Deterministic Builds](./docs/agent-md.mdx)
+- [Harness Reference](./docs/harness.mdx) · [AGENT.md &amp; Deterministic Builds](./docs/agent-md.mdx)
 - [Sessions, Events &amp; Parking](./docs/sessions.mdx) · [Sandboxes: Local, Docker, and Cloud](./docs/sandboxes.mdx)
 - [Evals &amp; Graders](./docs/evals.mdx) · [Session Protocol v1](./docs/protocol.mdx)
 
@@ -257,7 +257,7 @@ Apache-2.0 (with `@caveman-ai/protocol`, `@caveman-ai/evals`, and `caveman-evals
 <sub>
 <a href="./docs/index.mdx">Docs</a> ·
 <a href="./examples/README.md">Examples</a> ·
-<a href="./packages/harness/README.md">Harness v4</a> ·
+<a href="./packages/harness/README.md">Harness</a> ·
 <a href="./packages/agent/README.md">@caveman-ai/agent</a> ·
 <a href="https://caveman.so">Caveman</a>
 </sub>

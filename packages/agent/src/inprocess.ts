@@ -1,4 +1,4 @@
-// Direct in-process Harness v4 runner: runs @caveman-ai/harness HarnessSession
+// Direct in-process Harness runner: runs @caveman-ai/harness HarnessSession
 // directly in-process with zero external binary or daemon.
 import {
   appLoadoutFor,
@@ -44,7 +44,7 @@ export interface InProcessRunResult {
   readonly loadout: string;
 }
 
-/** Runs an AgentDefinition directly in-process on Harness v4 (zero external binary). */
+/** Runs an AgentDefinition directly in-process on Harness (zero external binary). */
 export async function runInProcess(options: InProcessRunOptions): Promise<InProcessRunResult> {
   const cwd = options.cwd ?? process.cwd();
   let model: HarnessModel;

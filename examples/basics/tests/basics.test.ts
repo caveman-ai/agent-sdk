@@ -6,7 +6,7 @@ import test from "node:test";
 import type { HarnessModel, HarnessStreamFn } from "../../../packages/agent/dist/harness.js";
 import { runHelloBilling } from "../01-hello-agent.ts";
 import { runGatedRefund } from "../02-tools-and-gates.ts";
-import { runHarnessSession } from "../03-harness-v4-session.ts";
+import { runHarnessSession } from "../03-harness-session.ts";
 import { buildTriageArtifact } from "../04-deterministic-build.ts";
 import { gradeSupportRun } from "../05-evals-and-graders.ts";
 
@@ -62,7 +62,7 @@ function scriptedStream(turns: ScriptTurn[]): HarnessStreamFn {
   };
 }
 
-test("01-hello-agent runs defineAgent + tool() in-process on Harness v4", async () => {
+test("01-hello-agent runs defineAgent + tool() in-process on Harness", async () => {
   const res = await runHelloBilling("Check invoice 4411", {
     model: FAKE_MODEL,
     stream: scriptedStream([
@@ -103,15 +103,15 @@ test("02-tools-and-gates enforces Caveman Gate approve and deny fail-closed", as
   assert.deepEqual(denied.executed, []);
 });
 
-test("03-harness-v4-session runs HarnessSession with appLoadoutFor, LocalEnv, and toHarnessTool", async () => {
+test("03-harness-session runs HarnessSession with appLoadoutFor, LocalEnv, and toHarnessTool", async () => {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "caveman-basics-harness-")));
   try {
     const { loadout, surface, outcome } = await runHarnessSession("Inspect directory", {
       cwd,
       model: FAKE_MODEL,
       stream: scriptedStream([
-        { toolCall: { name: "bash", arguments: { command: "echo harness-v4-ok" } } },
-        { toolCall: { name: "record_finding", arguments: { note: "harness-v4-ok observed" } } },
+        { toolCall: { name: "bash", arguments: { command: "echo harness-ok" } } },
+        { toolCall: { name: "record_finding", arguments: { note: "harness-ok observed" } } },
         { text: "Workspace inspected and finding recorded." },
       ]),
     });
