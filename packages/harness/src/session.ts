@@ -37,6 +37,7 @@ import { costOf, thinkingLevelFor, type Effort } from "./models.ts";
 import { Policy } from "./policy.ts";
 import { buildTools, envBlock, retryDelayMs, systemPromptOf } from "./run.ts";
 import type { NestedCall, NestedHooks } from "./tools/hooks.ts";
+import { createPlanningTools, type PlanningHooks, type PlanStep, type PlanUpdateInput, type ProposedPlanInput } from "./tools/planning.ts";
 import { Recorder } from "./trace.ts";
 import { wireSetup } from "./wire.ts";
 
@@ -68,7 +69,9 @@ export type SessionEvent =
   | { type: "compacted"; summaryTokens: number; before: number }
   | { type: "retry"; attempt: number; of: number; delayMs: number; error: string | undefined }
   | { type: "gate_requested"; request: GateRequest }
-  | { type: "gate_decided"; request: GateRequest; decision: GateDecision };
+  | { type: "gate_decided"; request: GateRequest; decision: GateDecision }
+  | { type: "plan_updated"; explanation?: string; plan: PlanStep[] }
+  | { type: "plan_proposed"; title?: string; planMarkdown: string };
 
 export interface TurnUsage {
   requests: number;
@@ -97,6 +100,12 @@ export interface TurnOptions {
   onEvent?: (event: SessionEvent) => void;
   /** Steering the host queued since the last call: drained after each batch of tool calls. */
   steering?: () => string[];
+  /** Per-turn system context injected cleanly without mutating the cached session prefix. */
+  systemContext?: string;
+  /** Per-turn developer context injected cleanly without mutating the cached session prefix. */
+  developerContext?: string;
+  /** Interaction mode for this turn: "plan" instructs the model to research and propose a plan without editing files. */
+  interactionMode?: "default" | "plan";
 }
 
 export interface HarnessSessionOptions {
@@ -113,6 +122,10 @@ export interface HarnessSessionOptions {
   tools?: AgentTool<any>[];
   /** Host text after the loadout's prompt (repository instructions, the runtime's); the whole system prompt on a loadout with no sections (app-general). Fixed for the session. */
   instructions?: string;
+  /** Additional developer-level instructions appended after `instructions` in the fixed session prefix. */
+  developerInstructions?: string;
+  /** First-class planning, structured user-question, and subagent delegation hooks exposed as tools on the session. */
+  planning?: PlanningHooks;
   /** A restored conversation (as `messages` gave it), without the system message. */
   messages?: AgentMessage[];
   hooks?: SessionHooks;
@@ -218,9 +231,41 @@ export class HarnessSession {
       end: (call, outcome) => this.#emit?.({ type: "nested_end", call, result: outcome.result, isError: outcome.isError }),
     };
     const built = buildTools(options.loadout, options.env, options.model.input.includes("image"), options.mcp ?? [], undefined, undefined, nested);
-    this.#tools = [...built.tools, ...(options.tools ?? [])];
+    const planningTools = options.planning === undefined
+      ? []
+      : createPlanningTools({
+        ...(options.planning.onPlanUpdated === undefined
+          ? {}
+          : {
+            onPlanUpdated: async (update: PlanUpdateInput) => {
+              this.#emit?.({
+                type: "plan_updated",
+                ...(update.explanation === undefined ? {} : { explanation: update.explanation }),
+                plan: update.plan,
+              });
+              await options.planning!.onPlanUpdated!(update);
+            },
+          }),
+        ...(options.planning.onPlanProposed === undefined
+          ? {}
+          : {
+            onPlanProposed: async (proposal: ProposedPlanInput) => {
+              this.#emit?.({
+                type: "plan_proposed",
+                ...(proposal.title === undefined ? {} : { title: proposal.title }),
+                planMarkdown: proposal.planMarkdown,
+              });
+              await options.planning!.onPlanProposed!(proposal);
+            },
+          }),
+        ...(options.planning.askUserQuestion === undefined ? {} : { askUserQuestion: options.planning.askUserQuestion }),
+        ...(options.planning.runSubagent === undefined ? {} : { runSubagent: options.planning.runSubagent }),
+      });
+    this.#tools = [...built.tools, ...planningTools, ...(options.tools ?? [])];
     this.#disposeTools = built.dispose;
-    const prompt = [systemPromptOf(options.loadout, options.env), options.instructions?.trim()].filter((part) => part !== undefined && part !== "").join("\n\n");
+    const prompt = [systemPromptOf(options.loadout, options.env), options.instructions?.trim(), options.developerInstructions?.trim()]
+      .filter((part) => part !== undefined && part !== "")
+      .join("\n\n");
     this.#system = createInitialSystemMessage(prompt, this.#tools.map(toToolDeclaration)) as AgentMessage | undefined;
     this.#history = portableMessages(options.messages ?? [], new Set(this.#tools.map((tool) => tool.name)));
     this.#turns = this.#history.some((message) => message.role === "user") ? 1 : 0;
@@ -328,6 +373,19 @@ export class HarnessSession {
       const orientation = first ? await levers.start() : undefined;
       const lead = first && loadout.context.env === "user" ? envBlock(this.env) : undefined;
       const parts: (TextContent | ImageContent)[] = typeof content === "string" ? [{ type: "text", text: content }] : [...content];
+      const contextBlocks: string[] = [];
+      if (options.systemContext?.trim()) contextBlocks.push(`<system_context>\n${options.systemContext.trim()}\n</system_context>`);
+      if (options.developerContext?.trim()) contextBlocks.push(`<developer_context>\n${options.developerContext.trim()}\n</developer_context>`);
+      if (options.interactionMode === "plan") {
+        contextBlocks.push(
+          "<interaction_mode name=\"plan\">\n" +
+          "You are in Plan Mode. Explore the codebase read-only, use `ask_user_question` if key decisions are genuinely ambiguous, " +
+          "track your research steps with `update_plan` if helpful, and finish by calling `propose_plan` with a clear, concrete Markdown implementation plan. " +
+          "Do NOT modify repository files or run mutating commands while in Plan Mode.\n" +
+          "</interaction_mode>",
+        );
+      }
+      if (contextBlocks.length > 0) parts.unshift({ type: "text", text: contextBlocks.join("\n\n") });
       if (lead !== undefined) parts.unshift({ type: "text", text: lead });
       if (orientation !== undefined) parts.push({ type: "text", text: orientation });
       const merged = mergeText(parts);

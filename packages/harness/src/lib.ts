@@ -5,6 +5,19 @@
  */
 export { HarnessSession, isCompactionSummary, portableMessages } from "./session.ts";
 export type { CallInfo, HarnessSessionOptions, NestedCall, SessionEvent, SessionHooks, TurnOptions, TurnOutcome, TurnUsage } from "./session.ts";
+export { createPlanningTools } from "./tools/planning.ts";
+export type {
+  PlanStep,
+  PlanStepStatus,
+  PlanUpdateInput,
+  PlanningHooks,
+  ProposedPlanInput,
+  SubagentRequest,
+  SubagentResult,
+  UserQuestion,
+  UserQuestionAnswer,
+  UserQuestionOption,
+} from "./tools/planning.ts";
 export { createCloudGateProvider, createGateHook, createMemoryGateProvider } from "./gate.ts";
 export type { CloudGateProviderOptions, GateConfig, GateDecision, GateProvider, GateRequest, GateRisk, GateRule, GateStatus, GateTerminalStatus } from "./gate.ts";
 export { APP_CLAUDE_LOADOUT, APP_CODE_LOADOUT, APP_GENERAL_LOADOUT, APP_GPT_LOADOUT, appLoadoutFor, appLoadouts, usesExecSurface } from "./app-loadouts.ts";

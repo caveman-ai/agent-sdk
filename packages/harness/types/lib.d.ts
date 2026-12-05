@@ -383,6 +383,60 @@ export declare function createMemoryGateProvider(
   decide: (request: GateRequest, signal?: AbortSignal) => Promise<Omit<GateDecision, "gateId"> | GateTerminalStatus> | Omit<GateDecision, "gateId"> | GateTerminalStatus,
 ): GateProvider;
 
+export type PlanStepStatus = "pending" | "in_progress" | "completed";
+export interface PlanStep {
+  step: string;
+  status: PlanStepStatus;
+}
+export interface PlanUpdateInput {
+  explanation?: string;
+  plan: PlanStep[];
+}
+export interface ProposedPlanInput {
+  title?: string;
+  planMarkdown: string;
+}
+export interface UserQuestionOption {
+  label: string;
+  description?: string;
+}
+export interface UserQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options: UserQuestionOption[];
+  multiSelect?: boolean;
+}
+export interface UserQuestionAnswer {
+  questionId: string;
+  selectedOptions?: string[];
+  freeText?: string;
+}
+export interface SubagentRequest {
+  title: string;
+  prompt: string;
+  role?: string;
+  readonly?: boolean;
+}
+export interface SubagentResult {
+  subagentThreadId?: string;
+  status: "completed" | "failed" | "interrupted";
+  summary: string;
+}
+export interface PlanningHooks {
+  onPlanUpdated?: (update: PlanUpdateInput) => void | Promise<void>;
+  onPlanProposed?: (proposal: ProposedPlanInput) => void | Promise<void>;
+  askUserQuestion?: (
+    questions: readonly UserQuestion[],
+    signal: AbortSignal | undefined,
+  ) => Promise<readonly UserQuestionAnswer[]>;
+  runSubagent?: (
+    request: SubagentRequest,
+    signal: AbortSignal | undefined,
+  ) => Promise<SubagentResult>;
+}
+export declare function createPlanningTools(hooks: PlanningHooks): HarnessTool[];
+
 export type SessionEvent =
   | { type: "pi"; event: { type: string; [key: string]: unknown } }
   | { type: "nested_start"; call: NestedCall }
@@ -391,7 +445,9 @@ export type SessionEvent =
   | { type: "compacted"; summaryTokens: number; before: number }
   | { type: "retry"; attempt: number; of: number; delayMs: number; error: string | undefined }
   | { type: "gate_requested"; request: GateRequest }
-  | { type: "gate_decided"; request: GateRequest; decision: GateDecision };
+  | { type: "gate_decided"; request: GateRequest; decision: GateDecision }
+  | { type: "plan_updated"; explanation?: string; plan: PlanStep[] }
+  | { type: "plan_proposed"; title?: string; planMarkdown: string };
 export interface TurnOutcome {
   status: "finished" | "stopped" | "error";
   stopReason: string;
@@ -403,6 +459,9 @@ export interface TurnOptions {
   signal?: AbortSignal;
   onEvent?: (event: SessionEvent) => void;
   steering?: () => string[];
+  systemContext?: string;
+  developerContext?: string;
+  interactionMode?: "default" | "plan";
 }
 export interface HarnessSessionOptions {
   model: HarnessModel;
@@ -413,6 +472,8 @@ export interface HarnessSessionOptions {
   mcp?: readonly McpToolHandle[];
   tools?: HarnessTool[];
   instructions?: string;
+  developerInstructions?: string;
+  planning?: PlanningHooks;
   messages?: HarnessMessage[];
   hooks?: SessionHooks;
   gate?: GateConfig;

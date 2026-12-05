@@ -40,6 +40,10 @@ export interface ToolDetails {
   handle?: string;
   /** R1: the output was shaped (`kind:tool`, e.g. `test:pytest`); the full log is `spill`. */
   shaped?: string;
+  /** True on intermediate streaming tool_execution_update payloads emitted while a command runs. */
+  streaming?: boolean;
+  /** Latest streamed output delta for live UI rendering. */
+  delta?: string;
 }
 
 type Limits = Record<string, number | boolean | string>;
@@ -331,11 +335,48 @@ const bashTool: Builder = (config, { env }, shared) => {
       command: Type.String({ description: "Bash command to execute" }),
       timeout: Type.Optional(Type.Number({ description: `Seconds to wait before returning while the command keeps running (default ${limits.default_yield_s}, max ${limits.max_yield_s})` })),
     }),
-    async execute(_id, params: { command: string; timeout?: number }, signal) {
+    async execute(_id, params: { command: string; timeout?: number }, signal, onUpdate) {
       const yieldS = Math.min(limits.max_yield_s, Math.max(limits.min_yield_s, params.timeout !== undefined && params.timeout > 0 ? params.timeout : limits.default_yield_s));
-      const run = await env.exec(params.command, {
-        yieldMs: Math.round(yieldS * 1000), timeoutMs: limits.hard_timeout_s * 1000, ...(signal === undefined ? {} : { signal }),
-      });
+      let streamed = "";
+      let pendingDelta = "";
+      let flushTimer: ReturnType<typeof setTimeout> | undefined;
+      const flushStream = () => {
+        if (flushTimer !== undefined) {
+          clearTimeout(flushTimer);
+          flushTimer = undefined;
+        }
+        if (pendingDelta === "" || onUpdate === undefined) return;
+        const delta = pendingDelta;
+        pendingDelta = "";
+        onUpdate({
+          content: [text(streamed)],
+          details: { truncated: false, streaming: true, delta },
+        });
+      };
+      const onOutput = onUpdate === undefined
+        ? undefined
+        : (chunk: string) => {
+          if (chunk === "") return;
+          streamed += chunk;
+          if (streamed.length > 64_000) streamed = streamed.slice(-64_000);
+          pendingDelta += chunk;
+          if (pendingDelta.length >= 2048) {
+            flushStream();
+          } else if (flushTimer === undefined) {
+            flushTimer = setTimeout(flushStream, 40);
+          }
+        };
+      let run: ExecResult;
+      try {
+        run = await env.exec(params.command, {
+          yieldMs: Math.round(yieldS * 1000),
+          timeoutMs: limits.hard_timeout_s * 1000,
+          ...(signal === undefined ? {} : { signal }),
+          ...(onOutput === undefined ? {} : { onOutput }),
+        });
+      } finally {
+        flushStream();
+      }
       const key = run.running ? run.handle! : "out";
       if (run.running) shared.commands.set(run.handle!, params.command);
       const shown = await shared.commandText(run, key, Math.round(yieldS), params.command);
