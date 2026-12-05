@@ -1,5 +1,5 @@
 /**
- * Caveman Gate: fail-closed human approval enforcement wired into Harness v4's
+ * Caveman Gate: fail-closed human approval enforcement wired into Harness's
  * direct (`beforeToolCall`) and nested (`program` / `exec` / MCP) tool calls.
  *
  * Security invariants:

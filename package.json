@@ -2,12 +2,18 @@
   "name": "caveman-agent",
   "version": "1.0.0",
   "private": true,
-  "description": "Open-source Caveman Agent SDK, Harness v4, Session Protocol, Evals, and React hooks.",
+  "description": "Open-source Caveman Agent SDK, Harness, Session Protocol, Evals, and React hooks.",
   "license": "Apache-2.0",
   "packageManager": "pnpm@10.14.0",
   "scripts": {
     "build": "pnpm --filter @caveman-ai/protocol build && pnpm --filter @caveman-ai/harness build && pnpm --filter @caveman-ai/agent build && pnpm --filter @caveman-ai/evals build",
     "test:examples": "node --experimental-strip-types --no-warnings --test examples/basics/tests/*.test.ts",
-    "test": "pnpm --filter @caveman-ai/protocol test && pnpm --filter @caveman-ai/harness test && pnpm --filter @caveman-ai/agent test && pnpm --filter @caveman-ai/evals test && pnpm --filter @caveman-ai/react test && pnpm test:examples"
+    "test": "pnpm --filter @caveman-ai/protocol test && pnpm --filter @caveman-ai/harness test && pnpm --filter @caveman-ai/agent test && pnpm --filter @caveman-ai/evals test && pnpm --filter @caveman-ai/react test && pnpm test:examples",
+    "banner": "node scripts/render-banner.mjs"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "fontkit": "2.0.4",
+    "wawoff2": "2.0.1"
   }
 }

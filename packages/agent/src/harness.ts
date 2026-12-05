@@ -1,5 +1,5 @@
 /**
- * Direct Harness v4 entrypoint on `@caveman-ai/agent/harness`.
+ * Direct Harness entrypoint on `@caveman-ai/agent/harness`.
  *
  * Re-exports the open-source `@caveman-ai/harness` engine (`HarnessSession`,
  * model-native loadouts, `LocalEnv`, `DockerEnv`, `SandboxEnv`, MCP helpers,
