@@ -513,3 +513,103 @@ export declare function resolveHarnessModel(
   spec: string,
   options?: ResolveHarnessModelOptions,
 ): { model: HarnessModel; stream: HarnessStreamFn };
+
+export interface WorktreeCheckpoint {
+  readonly id: string;
+  readonly ref: string;
+  readonly tree: string;
+  readonly label?: string;
+  readonly createdAt: string;
+}
+
+export interface WorktreeEnvOptions extends Omit<LocalEnvOptions, "cwd"> {
+  readonly repoPath: string;
+  readonly branch?: string;
+  readonly baseRef?: string;
+  readonly worktreePath?: string;
+  readonly cleanupOnClose?: boolean;
+  readonly deleteBranchOnClose?: boolean;
+}
+
+export declare class WorktreeEnv implements ExecEnv {
+  static create(options: WorktreeEnvOptions): Promise<WorktreeEnv>;
+  readonly id: string;
+  readonly cwd: string;
+  readonly repoPath: string;
+  readonly branch: string;
+  readonly baseRef: string;
+  readonly user: string | undefined;
+  readonly os: string | undefined;
+  readonly shellNote: string | undefined;
+  exec(command: string, options?: ExecOptions): Promise<ExecResult>;
+  poll(handle: string): Promise<ExecResult>;
+  wait(handle: string, ms: number, signal?: AbortSignal): Promise<ExecResult>;
+  kill(handle: string): Promise<ExecResult>;
+  readFile(path: string, range?: ReadRange): Promise<Uint8Array>;
+  writeFile(path: string, data: Uint8Array | string): Promise<void>;
+  stat(path: string): Promise<FileStat | undefined>;
+  readFiles(paths: string[]): Promise<(Uint8Array | Error)[]>;
+  writeFiles(files: { path: string; data: Uint8Array | string }[]): Promise<void>;
+  listDir(path: string): Promise<DirEntry[]>;
+  scratchDir(): Promise<string>;
+  resolvePath(path: string): string;
+  createCheckpoint(label?: string): Promise<WorktreeCheckpoint>;
+  listCheckpoints(): ReadonlyArray<WorktreeCheckpoint>;
+  rollback(checkpointId: string): Promise<WorktreeCheckpoint>;
+  diff(fromRef?: string): Promise<string>;
+  close(options?: { readonly removeWorktree?: boolean; readonly deleteBranch?: boolean }): Promise<void>;
+}
+
+export type ModelTier = "fast" | "balanced" | "frontier";
+
+export interface ParetoCandidate {
+  readonly model: string;
+  readonly tier: ModelTier;
+  readonly inputCostPerM?: number;
+  readonly outputCostPerM?: number;
+  readonly latencyMs?: number;
+  readonly qualityScore?: number;
+  readonly priority?: number;
+}
+
+export interface ParetoRouteInput {
+  readonly threadId?: string;
+  readonly prompt: string;
+  readonly interactionMode?: "default" | "plan";
+  readonly turnIndex?: number;
+  readonly retryAttempt?: number;
+  readonly previousFailure?: string;
+  readonly minTier?: ModelTier;
+  readonly forceReevaluate?: boolean;
+}
+
+export interface ParetoDecision {
+  readonly model: string;
+  readonly tier: ModelTier;
+  readonly reason: string;
+  readonly source: "local_pareto" | "sticky_cache" | "remote_fusion";
+  readonly stickyApplied: boolean;
+}
+
+export interface RemoteRouteScorer {
+  (input: ParetoRouteInput, candidates: ReadonlyArray<ParetoCandidate>, signal: AbortSignal): Promise<{
+    readonly model: string;
+    readonly reason?: string;
+  } | null>;
+}
+
+export interface ParetoRouterOptions {
+  readonly candidates: ReadonlyArray<ParetoCandidate>;
+  readonly stickyTurns?: number;
+  readonly remoteScorer?: RemoteRouteScorer;
+  readonly remoteTimeoutMs?: number;
+  readonly maxTrackedThreads?: number;
+}
+
+export interface ParetoRouter {
+  route(input: ParetoRouteInput): Promise<ParetoDecision>;
+  classify(input: ParetoRouteInput): { readonly tier: ModelTier; readonly reason: string };
+  resetThread(threadId?: string): void;
+}
+
+export declare function createParetoRouter(options: ParetoRouterOptions): ParetoRouter;

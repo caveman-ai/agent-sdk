@@ -125,7 +125,23 @@ export async function startCloud(client: Agents, start: CloudStart): Promise<Tra
    * nothing for input Cloud took whose answer could not be read.
    */
   const post = async (event: UserEvent) => {
-    const input = { request_id: randomUUID(), ...event };
+    const wireEvent =
+      event.type === "user.steer"
+        ? ({ type: "user.message", text: event.text } as const)
+        : event.type === "user.plan_decision"
+          ? ({
+              type: "user.message",
+              text:
+                event.decision === "approve"
+                  ? event.feedback?.trim() || `Plan ${event.plan_id} approved. Proceed with implementation.`
+                  : event.decision === "revise"
+                    ? `Revise plan ${event.plan_id}: ${event.feedback?.trim() || "Please revise."}`
+                    : `Plan ${event.plan_id} rejected${event.feedback ? `: ${event.feedback}` : "."}`,
+            } as const)
+          : event.type === "user.answer"
+            ? ({ type: "user.answer", ask_id: event.ask_id, text: event.text } as const)
+            : event;
+    const input = { request_id: randomUUID(), ...wireEvent };
     for (let attempt = 0; ; attempt++) {
       try {
         return await client.sendEvent(session.id, input);

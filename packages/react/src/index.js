@@ -30,6 +30,19 @@ export {
   reduceAgentEvent,
   reduceSessionEvent,
 } from "./events.js";
+export {
+  THREAD_INITIAL_STATE,
+  hydrateThreadSnapshot,
+  prependThreadHistory,
+  reduceThreadEvent,
+} from "./thread-reducer.js";
+export {
+  useThread,
+  useModelSelection,
+  useStickyScroll,
+  useQuestionHotkeys,
+  useTypeToFocus,
+} from "./workstation.js";
 
 /**
  * Dereferenced on call, never at import: this module renders on the server in
