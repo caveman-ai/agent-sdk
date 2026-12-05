@@ -17,12 +17,14 @@ export interface AgentServerOptions {
   readonly runtime: ThreadRuntime;
   /** Optional base path prefix stripped before routing (e.g. `"/api/agent"`). */
   readonly basePath?: string;
-  /** Optional bearer token. When set, every request must send `Authorization: Bearer <token>`. */
+  /** Optional non-empty bearer token. When set, every request must send `Authorization: Bearer <token>`. */
   readonly authToken?: string;
   /** Live delta coalescing window in ms for SSE streams (default `50`). */
   readonly coalesceMs?: number;
   /** SSE keepalive comment interval in ms (default `15000`). */
   readonly keepaliveMs?: number;
+  /** Maximum JSON request body size in bytes for `nodeHandler` (default `1048576` = 1 MiB). */
+  readonly maxBodyBytes?: number;
 }
 
 export interface AgentServer {
@@ -39,6 +41,12 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 function errorResponse(err: unknown): Response {
   if (err instanceof CavemanError) {
     const status =
@@ -51,8 +59,7 @@ function errorResponse(err: unknown): Response {
             : 500;
     return json({ error: { code: err.code, message: err.message } }, status);
   }
-  const message = err instanceof Error ? err.message : String(err);
-  return json({ error: { code: "internal_error", message } }, 500);
+  return json({ error: { code: "internal_error", message: "Internal server error." } }, 500);
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -62,11 +69,16 @@ function constantTimeEquals(a: string, b: string): boolean {
   return timingSafeEqual(ab, bb);
 }
 
+function checkAuthHeader(header: string | undefined, authToken: string | undefined): boolean {
+  if (authToken === undefined) return true;
+  if (authToken.length === 0) return false;
+  const value = header ?? "";
+  if (!value.startsWith("Bearer ")) return false;
+  return constantTimeEquals(value.slice(7), authToken);
+}
+
 function checkAuth(request: Request, authToken: string | undefined): boolean {
-  if (!authToken) return true;
-  const header = request.headers.get("authorization") ?? "";
-  if (!header.startsWith("Bearer ")) return false;
-  return constantTimeEquals(header.slice(7), authToken);
+  return checkAuthHeader(request.headers.get("authorization") ?? undefined, authToken);
 }
 
 async function readJsonBody(request: Request): Promise<Record<string, any>> {
@@ -86,9 +98,13 @@ async function readJsonBody(request: Request): Promise<Record<string, any>> {
 
 export function createAgentServer(options: AgentServerOptions): AgentServer {
   const { runtime, authToken } = options;
-  const basePath = (options.basePath ?? "").replace(/\/+$/u, "");
+  if (authToken !== undefined && authToken.trim().length === 0) {
+    throw new CavemanError("input_invalid", "authToken must be a non-empty string when provided.");
+  }
+  const basePath = stripTrailingSlashes(options.basePath ?? "");
   const coalesceMs = Math.max(0, options.coalesceMs ?? 50);
   const keepaliveMs = Math.max(1000, options.keepaliveMs ?? 15_000);
+  const maxBodyBytes = Math.max(1024, options.maxBodyBytes ?? 1_048_576);
 
   const handleFetch = async (request: Request): Promise<Response> => {
     if (!checkAuth(request, authToken)) {
@@ -100,7 +116,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     if (basePath && pathname.startsWith(basePath)) {
       pathname = pathname.slice(basePath.length) || "/";
     }
-    pathname = pathname.replace(/\/+$/u, "") || "/";
+    pathname = stripTrailingSlashes(pathname) || "/";
     const method = request.method.toUpperCase();
 
     try {
@@ -379,6 +395,18 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
 
     void (async () => {
       try {
+        // Authenticate BEFORE reading or buffering any request body bytes.
+        const rawAuth = Array.isArray(req.headers.authorization)
+          ? req.headers.authorization[0]
+          : req.headers.authorization;
+        if (!checkAuthHeader(rawAuth, authToken)) {
+          res.statusCode = 401;
+          res.setHeader("content-type", "application/json; charset=utf-8");
+          res.end(JSON.stringify({ error: { code: "unauthorized", message: "Missing or invalid bearer token." } }));
+          req.resume();
+          return;
+        }
+
         const host = req.headers.host ?? "localhost";
         const url = `http://${host}${req.url ?? "/"}`;
         const headers = new Headers();
@@ -395,8 +423,18 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
         let body: Buffer | undefined;
         if (hasBody) {
           const chunks: Buffer[] = [];
+          let totalBytes = 0;
           for await (const chunk of req) {
-            chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+            const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+            totalBytes += buf.byteLength;
+            if (totalBytes > maxBodyBytes) {
+              res.statusCode = 413;
+              res.setHeader("content-type", "application/json; charset=utf-8");
+              res.end(JSON.stringify({ error: { code: "payload_too_large", message: "Request body exceeds limit." } }));
+              req.destroy();
+              return;
+            }
+            chunks.push(buf);
           }
           body = Buffer.concat(chunks);
         }
@@ -421,11 +459,11 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
           res.write(value);
         }
         res.end();
-      } catch (err) {
+      } catch {
         if (!res.headersSent) {
           res.statusCode = 500;
           res.setHeader("content-type", "application/json; charset=utf-8");
-          res.end(JSON.stringify({ error: { code: "internal_error", message: String(err) } }));
+          res.end(JSON.stringify({ error: { code: "internal_error", message: "Internal server error." } }));
         } else {
           res.end();
         }

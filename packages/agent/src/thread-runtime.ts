@@ -16,6 +16,7 @@ import {
   appLoadouts,
   HarnessSession,
   LocalEnv,
+  portableMessages,
   resolveHarnessModel,
   type ExecEnv,
   type GateConfig,
@@ -91,6 +92,8 @@ export interface BackendTurnContext {
   readonly interactionMode: InteractionMode;
   readonly developerContext?: string;
   readonly systemContext?: string;
+  /** Durable prior conversation turns in this thread (including copied history on forked/reopened threads). */
+  readonly priorMessages: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly text: string }>;
   readonly signal: AbortSignal;
   /** Emits a durable event (persisted to ThreadStore + forwarded to subscribers). */
   readonly emitDurable: <T extends SessionEvent["type"]>(
@@ -143,8 +146,11 @@ export interface ThreadBackend {
   readonly capabilities: ProviderCapabilities;
   readonly models?: ReadonlyArray<ModelDescriptor>;
   runTurn(ctx: BackendTurnContext): Promise<BackendTurnOutcome>;
+  /** Stops active work without destroying retained workspace/checkpoints (used by forceStop). */
+  abortThread?(threadId: string): Promise<void>;
   createCheckpoint?(threadId: string, label?: string): Promise<{ readonly id: string; readonly ref: string; readonly label?: string } | undefined>;
   rollback?(threadId: string, checkpointId: string): Promise<void>;
+  /** Explicitly disposes backend session and workspace resources (used by deleteThread / runtime.close). */
   closeThread?(threadId: string): Promise<void>;
   close?(): Promise<void>;
 }
@@ -165,6 +171,8 @@ interface PendingAsk {
 }
 
 interface ActiveThreadState {
+  initialized: boolean;
+  deleted: boolean;
   running: boolean;
   seq: number;
   deltaSeq: number;
@@ -223,9 +231,16 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
 
   const ensureActive = async (threadId: string): Promise<ActiveThreadState> => {
     let state = threads.get(threadId);
-    if (state) return state;
+    if (state && state.initialized) return state;
     const snap = await store.getSnapshotWindow(threadId, { tail: 1 });
+    if (state) {
+      state.seq = Math.max(state.seq, snap?.newestSeq ?? 0);
+      state.initialized = true;
+      return state;
+    }
     state = {
+      initialized: true,
+      deleted: false,
       running: false,
       seq: snap?.newestSeq ?? 0,
       deltaSeq: 0,
@@ -251,14 +266,20 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
     state: ActiveThreadState,
     type: SessionEvent["type"],
     data: unknown,
-  ): Promise<SessionEvent> => {
+  ): Promise<SessionEvent | undefined> => {
+    if (state.deleted) return undefined;
     const event = {
       seq: ++state.seq,
       type,
       created_at: new Date().toISOString(),
       data,
     } as SessionEvent;
-    await store.appendEvent(threadId, event);
+    try {
+      await store.appendEvent(threadId, event);
+    } catch {
+      if (state.deleted) return undefined;
+      throw new CavemanError("store_write_failed", `Failed to persist event ${type} for thread ${threadId}.`);
+    }
     broadcast(state, event);
     return event;
   };
@@ -304,10 +325,18 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
         state.abortController = abortController;
 
         const thread = await store.getThread(threadId);
-        if (!thread) {
+        if (!thread || state.deleted) {
           turnCompletionWaiters.get(msg.inputId)?.reject(new CavemanError("thread_not_found", `Thread ${threadId} was deleted.`));
           turnCompletionWaiters.delete(msg.inputId);
           break;
+        }
+
+        // Snapshot durable prior messages before appending this turn's user.message (supports forks & restarts).
+        const priorSnap = await store.getSnapshotWindow(threadId, { tail: 200 });
+        const priorMessages: Array<{ readonly role: "user" | "assistant"; readonly text: string }> = [];
+        for (const ev of priorSnap?.events ?? []) {
+          if (ev.type === "user.message") priorMessages.push({ role: "user", text: ev.data.text });
+          else if (ev.type === "agent.message") priorMessages.push({ role: "assistant", text: ev.data.text });
         }
 
         const effectiveMode = msg.interactionMode ?? thread.interactionMode;
@@ -345,6 +374,7 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
             text: msg.text,
             ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
             interactionMode: effectiveMode,
+            priorMessages,
             signal: abortController.signal,
             emitDurable: async (type, data) => {
               await emitDurable(threadId, state, type, data);
@@ -467,25 +497,31 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
           state.currentTurnId = null;
         }
 
-        await emitDurable(threadId, state, "turn.terminal", {
-          turn_id: turnId,
-          stop_reason: outcome.stopReason,
-          ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
-        });
-        await emitDurable(threadId, state, "session.status", {
-          status: "idle",
-          stop_reason: outcome.stopReason,
-          ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
-        });
+        if (!state.deleted) {
+          await emitDurable(threadId, state, "turn.terminal", {
+            turn_id: turnId,
+            stop_reason: outcome.stopReason,
+            ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
+          }).catch(() => undefined);
+          await emitDurable(threadId, state, "session.status", {
+            status: "idle",
+            stop_reason: outcome.stopReason,
+            ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
+          }).catch(() => undefined);
+        }
 
         turnCompletionWaiters.get(msg.inputId)?.resolve(outcome);
         turnCompletionWaiters.delete(msg.inputId);
 
+        if (state.deleted) break;
         current = state.queue.shift();
       }
       state.running = false;
       state.drainPromise = null;
-    })();
+    })().catch(() => {
+      state.running = false;
+      state.drainPromise = null;
+    });
     state.drainPromise = run;
   };
 
@@ -513,8 +549,18 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
     },
 
     async deleteThread(threadId: string) {
-      await runtime.forceStop(threadId).catch(() => undefined);
       const state = threads.get(threadId);
+      if (state) {
+        // Fence off new admissions immediately before aborting & waiting for drain to settle.
+        state.deleted = true;
+      }
+      await runtime.forceStop(threadId).catch(() => undefined);
+      if (state?.drainPromise) {
+        await Promise.race([
+          state.drainPromise.catch(() => undefined),
+          new Promise<void>((r) => setTimeout(r, 1500)),
+        ]);
+      }
       if (state) {
         for (const sub of state.subscribers) sub.coalescer.dispose();
         state.subscribers.clear();
@@ -543,9 +589,12 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
     async send(threadId: string, text: string, opts: SendMessageOptions = {}): Promise<SendMessageReceipt> {
       const trimmed = text.trim();
       if (!trimmed) throw new CavemanError("input_invalid", "Message text cannot be empty.");
+      const existingState = threads.get(threadId);
+      if (existingState?.deleted) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
       const thread = await store.getThread(threadId);
       if (!thread) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
       const state = await ensureActive(threadId);
+      if (state.deleted) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
       const inputId = `in_${randomUUID().slice(0, 12)}`;
       const mode = opts.mode ?? "follow_up";
       const item: QueuedMessage = {
@@ -614,7 +663,8 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       }
       rejectAllPendingAsks(state, "Force stopped by user.");
       state.abortController?.abort();
-      await backend.closeThread?.(threadId);
+      // Abort active work WITHOUT disposing retained worktrees/checkpoints (reserved for deleteThread/close).
+      await backend.abortThread?.(threadId);
     },
 
     resolveApproval(threadId: string, askId: string, decision: "allow" | "deny", message?: string): boolean {
@@ -709,6 +759,8 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       let state = threads.get(threadId);
       if (!state) {
         state = {
+          initialized: false,
+          deleted: false,
           running: false,
           seq: 0,
           deltaSeq: 0,
@@ -791,57 +843,68 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
   interface LiveEntry {
     session: HarnessSession;
     env: ExecEnv;
+    modelKey: string;
+    provider: string;
+    loadoutName: string;
     turnCount: number;
     activeCtx: BackendTurnContext | null;
   }
 
   const sessions = new Map<string, LiveEntry>();
 
-  const resolveModelAndStream = (spec: string | HarnessModel): { model: HarnessModel; stream: HarnessStreamFn } => {
+  const resolveModelAndStream = (spec: string | HarnessModel): { model: HarnessModel; stream: HarnessStreamFn; modelKey: string; provider: string } => {
     if (typeof spec !== "string") {
       if (!options.stream) {
         throw new CavemanError("stream_required", "createInProcessBackend requires `stream` when `model` is a HarnessModel object.");
       }
-      return { model: spec, stream: options.stream };
+      const provider = String((spec as any).provider ?? "custom");
+      const id = String((spec as any).id ?? "custom");
+      return { model: spec, stream: options.stream, modelKey: `${provider}/${id}`, provider };
     }
     const resolved = resolveHarnessModel(spec, {
       ...(options.apiKey === undefined ? {} : { apiKey: options.apiKey }),
       ...(options.baseUrl === undefined ? {} : { baseUrl: options.baseUrl }),
     });
-    return { model: resolved.model, stream: options.stream ?? resolved.stream };
+    const provider = String((resolved.model as any).provider ?? spec.split("/")[0] ?? "unknown");
+    return { model: resolved.model, stream: options.stream ?? resolved.stream, modelKey: spec, provider };
   };
 
-  const getOrCreateEntry = async (thread: ThreadRecord, modelSpec: string | HarnessModel): Promise<LiveEntry> => {
-    const existing = sessions.get(thread.id);
-    if (existing) return existing;
-
-    const { model, stream } = resolveModelAndStream(modelSpec);
+  const selectLoadout = (model: HarnessModel) => {
     const presets = appLoadouts();
-    const loadout =
-      options.loadout === "claude"
-        ? presets.claude
-        : options.loadout === "gpt"
-          ? presets.gpt
-          : options.loadout === "code"
-            ? presets.code
-            : options.agent?.computer === "none"
-              ? presets.general
-              : appLoadoutFor(model);
+    if (options.loadout === "claude") return presets.claude;
+    if (options.loadout === "gpt") return presets.gpt;
+    if (options.loadout === "code") return presets.code;
+    if (options.loadout === "general") return presets.general;
+    // Match documented AgentDefinition default: when an agent definition omits `computer` or sets `"none"`,
+    // run tool-only (`general`) without shell/file computer access.
+    if (options.agent !== undefined) {
+      return options.agent.computer && options.agent.computer !== "none"
+        ? appLoadoutFor(model)
+        : presets.general;
+    }
+    return appLoadoutFor(model);
+  };
 
-    const env = options.env
-      ? await options.env(thread)
-      : new LocalEnv({ cwd: options.cwd ?? process.cwd() });
-
+  const buildSession = (params: {
+    entry: LiveEntry;
+    env: ExecEnv;
+    model: HarnessModel;
+    stream: HarnessStreamFn;
+    loadout: ReturnType<typeof selectLoadout>;
+    initialMessages?: readonly unknown[];
+  }): HarnessSession => {
+    const disallowed = new Set(options.agent?.disallowedTools ?? []);
     const customTools = (options.agent?.tools ?? [])
-      .filter((t): t is Exclude<typeof t, string> => typeof t !== "string");
+      .filter((t): t is Exclude<typeof t, string> => typeof t !== "string")
+      .filter((t) => !disallowed.has(t.name));
 
     const tools = customTools.map((t) => ({
       name: t.name,
       label: t.name,
       description: t.description,
       parameters: t.inputSchema as any,
-      execute: async (_id: string, params: any) => {
-        const res = await t.call(params);
+      execute: async (_id: string, p: any) => {
+        const res = await t.call(p);
         return { content: [{ type: "text" as const, text: res.content }], details: { isError: res.isError } };
       },
     }));
@@ -879,21 +942,34 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
           }
         : undefined;
 
-    const entry: LiveEntry = {
-      session: null as unknown as HarnessSession,
-      env,
-      turnCount: 0,
-      activeCtx: null,
-    };
+    const declaredToolNames = new Set(tools.map((t) => t.name));
+    const seedMessages =
+      params.initialMessages && params.initialMessages.length > 0
+        ? portableMessages(params.initialMessages, declaredToolNames)
+        : undefined;
 
-    entry.session = new HarnessSession({
-      env,
-      loadout,
-      model,
-      stream,
+    const { entry } = params;
+    return new HarnessSession({
+      env: params.env,
+      loadout: params.loadout,
+      model: params.model,
+      stream: params.stream,
       instructions: options.agent?.instructions,
       tools,
+      ...(seedMessages === undefined ? {} : { messages: seedMessages }),
       ...(gate === undefined ? {} : { gate }),
+      ...(disallowed.size === 0
+        ? {}
+        : {
+            hooks: {
+              beforeCall: async (call) => {
+                if (disallowed.has(call.name)) {
+                  return `Tool "${call.name}" is disallowed by agent policy.`;
+                }
+                return undefined;
+              },
+            },
+          }),
       planning: {
         onPlanUpdated: async (update) => {
           await entry.activeCtx?.emitDurable("plan.updated", {
@@ -948,7 +1024,73 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
         },
       },
     });
+  };
 
+  const getOrCreateEntry = async (
+    thread: ThreadRecord,
+    modelSpec: string | HarnessModel,
+    priorMessages: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly text: string }>,
+  ): Promise<LiveEntry> => {
+    const { model, stream, modelKey, provider } = resolveModelAndStream(modelSpec);
+    const loadout = selectLoadout(model);
+    const loadoutName = String((loadout as any).name ?? "default");
+    const existing = sessions.get(thread.id);
+
+    if (existing) {
+      if (existing.modelKey === modelKey) return existing;
+      if (existing.provider === provider && existing.loadoutName === loadoutName) {
+        // Same provider & tool surface: switch model in place preserving full prompt-cache conversation state.
+        existing.session.setModel(model);
+        existing.modelKey = modelKey;
+        return existing;
+      }
+      // Cross-provider or loadout switch: rebuild HarnessSession preserving portableMessages and keeping the SAME env!
+      existing.session.pauseKeepAlive();
+      const carried = existing.session.messages;
+      existing.session = buildSession({
+        entry: existing,
+        env: existing.env,
+        model,
+        stream,
+        loadout,
+        initialMessages: carried,
+      });
+      existing.modelKey = modelKey;
+      existing.provider = provider;
+      existing.loadoutName = loadoutName;
+      return existing;
+    }
+
+    const env = options.env
+      ? await options.env(thread)
+      : new LocalEnv({ cwd: options.cwd ?? process.cwd() });
+
+    const entry: LiveEntry = {
+      session: null as unknown as HarnessSession,
+      env,
+      modelKey,
+      provider,
+      loadoutName,
+      turnCount: 0,
+      activeCtx: null,
+    };
+
+    // Hydrate conversation history for forked or restarted threads from durable ThreadStore turns.
+    const initialMessages =
+      priorMessages.length > 0
+        ? priorMessages.map((m) =>
+            m.role === "user"
+              ? { role: "user", content: [{ type: "text", text: m.text }], timestamp: Date.now() }
+              : {
+                  role: "assistant",
+                  content: [{ type: "text", text: m.text }],
+                  stopReason: "stop",
+                  timestamp: Date.now(),
+                },
+          )
+        : undefined;
+
+    entry.session = buildSession({ entry, env, model, stream, loadout, initialMessages });
     sessions.set(thread.id, entry);
     return entry;
   };
@@ -982,7 +1124,7 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
         throw new CavemanError("model_missing", "No model or ParetoRouter configured on createInProcessBackend.");
       }
 
-      const entry = await getOrCreateEntry(ctx.thread, chosenModelSpec);
+      const entry = await getOrCreateEntry(ctx.thread, chosenModelSpec, ctx.priorMessages);
       entry.activeCtx = ctx;
       entry.turnCount += 1;
 
@@ -1124,6 +1266,12 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
       await entry.env.rollback(checkpointId);
     },
 
+    async abortThread(threadId: string) {
+      // Pause keepalive without closing the env so uncommitted edits & WorktreeEnv checkpoints remain intact.
+      const entry = sessions.get(threadId);
+      entry?.session.pauseKeepAlive();
+    },
+
     async closeThread(threadId: string) {
       const entry = sessions.get(threadId);
       if (!entry) return;
@@ -1207,6 +1355,21 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
     return handle;
   };
 
+  const inlineTools = new Map(
+    (typeof options.agent === "object" && options.agent !== null ? options.agent.tools ?? [] : [])
+      .filter((t): t is Exclude<typeof t, string> => typeof t !== "string")
+      .map((t) => [t.name, t] as const),
+  );
+
+  const formatForkContext = (prior: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly text: string }>, nextTask: string): string => {
+    if (prior.length === 0) return nextTask;
+    const excerpt = prior
+      .slice(-16)
+      .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.text.slice(0, 1200)}`)
+      .join("\n\n");
+    return `Prior conversation context (forked thread):\n${excerpt}\n\n---\nCurrent request:\n${nextTask}`;
+  };
+
   return {
     name: "caveman-cloud",
     capabilities: {
@@ -1224,10 +1387,15 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
 
     async runTurn(ctx: BackendTurnContext): Promise<BackendTurnOutcome> {
       let handle = handles.get(ctx.thread.id);
+      let expectedMailId: string | undefined;
+      let mailAccepted = false;
+
       if (!handle) {
-        handle = await startHandle(ctx.thread, ctx.text, ctx.model);
+        const firstTask = formatForkContext(ctx.priorMessages, ctx.text);
+        handle = await startHandle(ctx.thread, firstTask, ctx.model);
+        mailAccepted = true;
       } else {
-        await handle.transport.message(ctx.text);
+        expectedMailId = await handle.transport.message(ctx.text);
       }
 
       const onAbort = () => {
@@ -1248,12 +1416,58 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
           const ev = next.value;
           if (isEphemeralEvent(ev)) continue;
 
+          if (ev.type === "user.message" && expectedMailId && ev.data.input_id === expectedMailId) {
+            mailAccepted = true;
+          } else if (ev.type === "session.error" && expectedMailId && ev.data.input_id === expectedMailId) {
+            // Cloud explicitly refused this follow-up message (no turn started): unblock immediately.
+            await ctx.emitDurable("session.error", ev.data);
+            return { stopReason: "error", usage: handle.lastUsage };
+          }
+
           if (ev.type === "agent.message") {
             lastMessage = ev.data.text;
           } else if (ev.type === "session.usage") {
             handle.lastUsage = ev.data;
           } else if (ev.type === "requires_action") {
             const ask = ev.data;
+            if (ask.kind === "tool") {
+              if (ask.truncated) {
+                await handle.transport.send({
+                  type: "user.tool_result",
+                  ask_id: ask.ask_id,
+                  content: `Tool "${ask.name}" input was truncated on the wire and could not be executed.`,
+                  is_error: true,
+                });
+                continue;
+              }
+              const handler = inlineTools.get(ask.name);
+              if (!handler) {
+                await handle.transport.send({
+                  type: "user.tool_result",
+                  ask_id: ask.ask_id,
+                  content: `No local handler registered for custom tool "${ask.name}".`,
+                  is_error: true,
+                });
+                continue;
+              }
+              try {
+                const res = await handler.call(ask.input);
+                await handle.transport.send({
+                  type: "user.tool_result",
+                  ask_id: ask.ask_id,
+                  content: res.content,
+                  is_error: Boolean(res.isError),
+                });
+              } catch (err) {
+                await handle.transport.send({
+                  type: "user.tool_result",
+                  ask_id: ask.ask_id,
+                  content: err instanceof Error ? err.message : String(err),
+                  is_error: true,
+                });
+              }
+              continue;
+            }
             if (ask.kind === "approval") {
               const decision = await ctx.requestApproval({
                 ...(ask.question === undefined ? {} : { question: ask.question }),
@@ -1291,11 +1505,16 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
           }
 
           if (ev.type === "session.status" && (ev.data.status === "idle" || ev.data.status === "terminated")) {
-            stopReason = ev.data.stop_reason ?? "end_turn";
             if (ev.data.status === "terminated") {
               handles.delete(ctx.thread.id);
+              stopReason = ev.data.stop_reason ?? "end_turn";
+              break;
             }
-            break;
+            // Only finish on `idle` once our follow-up mail was accepted (ignore stale idle from a prior turn).
+            if (mailAccepted) {
+              stopReason = ev.data.stop_reason ?? "end_turn";
+              break;
+            }
           }
         }
       } finally {
@@ -1303,6 +1522,13 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
       }
 
       return { stopReason, text: lastMessage, usage: handle.lastUsage };
+    },
+
+    async abortThread(threadId: string) {
+      const handle = handles.get(threadId);
+      if (handle) {
+        await handle.transport.send({ type: "user.interrupt" }).catch(() => undefined);
+      }
     },
 
     async closeThread(threadId: string) {

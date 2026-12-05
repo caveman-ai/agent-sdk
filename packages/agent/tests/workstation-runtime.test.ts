@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -280,5 +280,69 @@ test("createAgentServer enforces bearer auth and serves capabilities, snapshots,
   abort.abort();
   await reader.cancel().catch(() => undefined);
 
+  // Empty authToken fails closed at server creation
+  assert.throws(() => createAgentServer({ runtime, authToken: "" }), /non-empty/);
+
   await runtime.close();
+});
+
+test("regression: reopened thread subscribe->send preserves seq, truncated jsonl repairs cleanly, and active deleteThread settles cleanly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "caveman-reg-test-"));
+  try {
+    // 1. Seed store with 3 events + a simulated crash-truncated trailing line
+    const store1 = new JsonlThreadStore({ dir });
+    const t = await store1.createThread({ id: "thr_reopen", title: "Reopen" });
+    for (let i = 1; i <= 3; i++) {
+      await store1.appendEvent(t.id, {
+        seq: i,
+        type: "agent.message",
+        created_at: new Date().toISOString(),
+        data: { text: `old-${i}` },
+      });
+    }
+    appendFileSync(join(dir, t.id, "events.jsonl"), '{"seq":4,"type":"broken');
+
+    // 2. Fresh runtime after restart: subscribe BEFORE send must still load seq=3 and repair the journal
+    const store2 = new JsonlThreadStore({ dir });
+    let closedCount = 0;
+    let abortedCount = 0;
+    const base = makeMockBackend();
+    const runtime = createThreadRuntime({
+      store: store2,
+      backend: {
+        ...base,
+        async abortThread() {
+          abortedCount += 1;
+        },
+        async closeThread() {
+          closedCount += 1;
+        },
+      },
+    });
+    const unsub = runtime.subscribe(t.id, () => undefined);
+    await runtime.sendAndWait(t.id, "after restart");
+    unsub();
+
+    // Reload from disk with a brand new store to prove new events survived past the repaired crash boundary
+    const store3 = new JsonlThreadStore({ dir });
+    const snap = await store3.getSnapshotWindow(t.id, { tail: 50 });
+    assert.ok(snap);
+    assert.ok(snap.newestSeq! > 3, "new events must advance beyond seq=3");
+    assert.ok(snap.events.some((e) => e.type === "agent.message" && (e.data as any).text === "Echo: after restart"));
+
+    // 3. forceStop calls abortThread (preserving workspace) and NOT closeThread
+    await runtime.forceStop(t.id);
+    assert.equal(abortedCount, 1);
+    assert.equal(closedCount, 0);
+
+    // 4. Deleting an active thread mid-turn settles cleanly with zero unhandled rejections
+    const slow = runtime.sendAndWait(t.id, "slow-turn").catch(() => ({ stopReason: "interrupted" as const }));
+    await new Promise((r) => setTimeout(r, 20));
+    await runtime.deleteThread(t.id);
+    await slow;
+    assert.equal(closedCount, 1);
+    await runtime.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

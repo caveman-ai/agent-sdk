@@ -260,11 +260,22 @@ export interface JsonlThreadStoreOptions {
 export class JsonlThreadStore implements ThreadStore {
   private readonly dir: string;
   private readonly maxCachedThreads: number;
-  private readonly cache = new Map<string, { thread: ThreadRecord; events: SessionEvent[] }>();
+  private readonly cache = new Map<string, { thread: ThreadRecord; events: SessionEvent[]; needsRepair: boolean }>();
+  private readonly locks = new Map<string, Promise<unknown>>();
 
   constructor(options: JsonlThreadStoreOptions) {
     this.dir = resolve(options.dir);
     this.maxCachedThreads = Math.max(4, options.maxCachedThreads ?? 64);
+  }
+
+  private withThreadLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(threadId) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const cleanup = run.finally(() => {
+      if (this.locks.get(threadId) === cleanup) this.locks.delete(threadId);
+    });
+    this.locks.set(threadId, cleanup);
+    return run;
   }
 
   private threadDir(threadId: string): string {
@@ -280,7 +291,7 @@ export class JsonlThreadStore implements ThreadStore {
     return join(this.threadDir(threadId), "events.jsonl");
   }
 
-  private touchCache(threadId: string, entry: { thread: ThreadRecord; events: SessionEvent[] }): void {
+  private touchCache(threadId: string, entry: { thread: ThreadRecord; events: SessionEvent[]; needsRepair: boolean }): void {
     if (this.cache.has(threadId)) this.cache.delete(threadId);
     this.cache.set(threadId, entry);
     if (this.cache.size > this.maxCachedThreads) {
@@ -298,7 +309,17 @@ export class JsonlThreadStore implements ThreadStore {
     await rename(tmp, target);
   }
 
-  private async load(threadId: string): Promise<{ thread: ThreadRecord; events: SessionEvent[] } | undefined> {
+  private async writeEventsAtomic(threadId: string, events: ReadonlyArray<SessionEvent>): Promise<void> {
+    const dir = this.threadDir(threadId);
+    await mkdir(dir, { recursive: true });
+    const target = this.eventsPath(threadId);
+    const tmp = `${target}.${randomUUID().slice(0, 8)}.tmp`;
+    const payload = events.length > 0 ? events.map((e) => JSON.stringify(e)).join("\n") + "\n" : "";
+    await writeFile(tmp, payload, { mode: 0o600 });
+    await rename(tmp, target);
+  }
+
+  private async load(threadId: string): Promise<{ thread: ThreadRecord; events: SessionEvent[]; needsRepair: boolean } | undefined> {
     assertSafeThreadId(threadId);
     const cached = this.cache.get(threadId);
     if (cached) {
@@ -313,8 +334,13 @@ export class JsonlThreadStore implements ThreadStore {
     }
     const thread = JSON.parse(metaRaw) as ThreadRecord;
     const events: SessionEvent[] = [];
+    let needsRepair = false;
     try {
-      const lines = (await readFile(this.eventsPath(threadId), "utf8")).split("\n");
+      const raw = await readFile(this.eventsPath(threadId), "utf8");
+      if (raw.length > 0 && !raw.endsWith("\n")) {
+        needsRepair = true;
+      }
+      const lines = raw.split("\n");
       const seen = new Set<number>();
       for (const line of lines) {
         const trimmed = line.trim();
@@ -324,16 +350,19 @@ export class JsonlThreadStore implements ThreadStore {
           if (!seen.has(parsed.seq)) {
             seen.add(parsed.seq);
             events.push(parsed);
+          } else {
+            needsRepair = true;
           }
         } catch {
-          // Skip partial trailing line from an unclean crash rather than losing the whole thread.
+          // Truncated/corrupted trailing record from an unclean crash: mark for atomic repair before next append.
+          needsRepair = true;
         }
       }
       events.sort((a, b) => a.seq - b.seq);
     } catch {
       // No events yet.
     }
-    const entry = { thread, events };
+    const entry = { thread, events, needsRepair };
     this.touchCache(threadId, entry);
     return entry;
   }
@@ -357,7 +386,7 @@ export class JsonlThreadStore implements ThreadStore {
       ...(input.metadata === undefined ? {} : { metadata: { ...input.metadata } }),
     };
     await this.writeMetaAtomic(record);
-    this.touchCache(id, { thread: record, events: [] });
+    this.touchCache(id, { thread: record, events: [], needsRepair: false });
     return record;
   }
 
@@ -406,16 +435,23 @@ export class JsonlThreadStore implements ThreadStore {
 
   async appendEvent(threadId: string, event: SessionEvent): Promise<void> {
     if (isEphemeralEvent(event)) return;
-    const entry = await this.load(threadId);
-    if (!entry) throw new Error(`Thread not found: ${threadId}`);
-    if (entry.events.some((e) => e.seq === event.seq)) return;
-    entry.events.push(event);
-    entry.events.sort((a, b) => a.seq - b.seq);
-    entry.thread = { ...entry.thread, updatedAt: new Date().toISOString() };
-    await mkdir(this.threadDir(threadId), { recursive: true });
-    await appendFile(this.eventsPath(threadId), JSON.stringify(event) + "\n", { mode: 0o600 });
-    await this.writeMetaAtomic(entry.thread);
-    this.touchCache(threadId, entry);
+    await this.withThreadLock(threadId, async () => {
+      const entry = await this.load(threadId);
+      if (!entry) throw new Error(`Thread not found: ${threadId}`);
+      if (entry.events.some((e) => e.seq === event.seq)) return;
+      if (entry.needsRepair) {
+        // Repair any missing trailing newline or truncated crash fragment atomically before appending.
+        await this.writeEventsAtomic(threadId, entry.events);
+        entry.needsRepair = false;
+      }
+      entry.events.push(event);
+      entry.events.sort((a, b) => a.seq - b.seq);
+      entry.thread = { ...entry.thread, updatedAt: new Date().toISOString() };
+      await mkdir(this.threadDir(threadId), { recursive: true });
+      await appendFile(this.eventsPath(threadId), JSON.stringify(event) + "\n", { mode: 0o600 });
+      await this.writeMetaAtomic(entry.thread);
+      this.touchCache(threadId, entry);
+    });
   }
 
   async getSnapshotWindow(
@@ -471,9 +507,8 @@ export class JsonlThreadStore implements ThreadStore {
         ...(options.upToSeq === undefined ? {} : { source_turn_id: String(options.upToSeq) }),
       },
     });
-    const payload = copied.map((e) => JSON.stringify(e)).join("\n") + "\n";
-    await writeFile(this.eventsPath(forked.id), payload, { mode: 0o600 });
-    this.touchCache(forked.id, { thread: forked, events: copied });
+    await this.writeEventsAtomic(forked.id, copied);
+    this.touchCache(forked.id, { thread: forked, events: copied, needsRepair: false });
     return forked;
   }
 }

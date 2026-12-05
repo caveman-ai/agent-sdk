@@ -19,8 +19,14 @@ import {
 
 const scheduleFrame = (flush) => globalThis.requestAnimationFrame(flush);
 
+function stripTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 function threadPath(api, threadId, suffix = "") {
-  return `${api.replace(/\/+$/u, "")}/threads/${encodeURIComponent(threadId)}${suffix}`;
+  return `${stripTrailingSlashes(api)}/threads/${encodeURIComponent(threadId)}${suffix}`;
 }
 
 function isEditableElement(target) {
