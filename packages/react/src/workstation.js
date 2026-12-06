@@ -58,12 +58,24 @@ export function useThread({ api, threadId, tail = 80 }) {
   const [state, setState] = useState(THREAD_INITIAL_STATE);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const sourceRef = useRef(null);
+  const scopeRef = useRef(null);
+  const activeScope = () => {
+    const scope = scopeRef.current;
+    return scope?.api === api && scope.threadId === threadId ? scope : null;
+  };
+  const updateScope = (scope, update) => {
+    if (scope === null || scopeRef.current !== scope) return;
+    setState(prev => scopeRef.current === scope ? update(prev) : prev);
+  };
   const batchRef = useRef(null);
   batchRef.current ??= createBatcher(setState, scheduleFrame);
   const batch = batchRef.current;
 
   useEffect(() => {
     let cancelled = false;
+    const scope = { api, threadId, loadingOlder: false };
+    scopeRef.current = scope;
+    setLoadingOlder(false);
     batch.cancel();
     setState({ ...THREAD_INITIAL_STATE, seenSeqs: new Set(), status: "connecting" });
 
@@ -120,6 +132,7 @@ export function useThread({ api, threadId, tail = 80 }) {
 
     return () => {
       cancelled = true;
+      if (scopeRef.current === scope) scopeRef.current = null;
       sourceRef.current?.close();
       sourceRef.current = null;
       batch.cancel();
@@ -127,7 +140,9 @@ export function useThread({ api, threadId, tail = 80 }) {
   }, [api, threadId, tail, batch]);
 
   const loadOlder = useCallback(async (limit = tail) => {
-    if (!state.hasMoreBefore || state.oldestSeq === null || loadingOlder) return;
+    const scope = activeScope();
+    if (!scope || !state.hasMoreBefore || state.oldestSeq === null || scope.loadingOlder) return;
+    scope.loadingOlder = true;
     setLoadingOlder(true);
     try {
       const url = threadPath(
@@ -138,9 +153,12 @@ export function useThread({ api, threadId, tail = 80 }) {
       const res = await fetch(url, { credentials: "same-origin" });
       if (!res.ok) return;
       const page = await res.json();
-      setState((prev) => prependThreadHistory(prev, page));
+      updateScope(scope, (prev) => prependThreadHistory(prev, page));
     } finally {
-      setLoadingOlder(false);
+      scope.loadingOlder = false;
+      if (scopeRef.current === scope) {
+        setLoadingOlder(prev => scopeRef.current === scope ? false : prev);
+      }
     }
   }, [api, threadId, tail, state.hasMoreBefore, state.oldestSeq, loadingOlder]);
 
@@ -158,10 +176,12 @@ export function useThread({ api, threadId, tail = 80 }) {
   const send = useCallback(async (text, options = {}) => {
     const trimmed = String(text ?? "").trim();
     if (!trimmed) throw new Error("cave_react_input_required");
+    const scope = activeScope();
+    if (!scope) throw new Error("cave_react_thread_view_changed");
     const optimisticId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const mode = options.mode ?? "follow_up";
 
-    setState((prev) => ({
+    updateScope(scope, (prev) => ({
       ...prev,
       phase: prev.status === "running" ? prev.phase : "sending",
       messages:
@@ -181,7 +201,7 @@ export function useThread({ api, threadId, tail = 80 }) {
       return await res.json();
     } catch (err) {
       // Roll back optimistic message cleanly on transport error.
-      setState((prev) => ({
+      updateScope(scope, (prev) => ({
         ...prev,
         phase: "error",
         error: { code: "send_failed", message: String(err) },

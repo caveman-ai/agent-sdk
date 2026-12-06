@@ -45,5 +45,8 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "devDependencies": {
+    "react-test-renderer": "19.3.1"
   }
 }
