@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createElement } from "react";
+import { createElement, useEffect, useLayoutEffect, StrictMode } from "react";
 import { create, act } from "react-test-renderer";
 import { useThread } from "../src/workstation.js";
 
@@ -98,3 +98,38 @@ test("current-view send failure still removes its optimistic echo and reports fa
   assert.equal(app.view().messages.some(m => m.optimistic), false);
   assert.equal(app.view().error.code, "send_failed");
 });
+
+for (const [name, effect] of [["layout effect", useLayoutEffect], ["passive effect", useEffect]]) {
+  test(`send from child ${name} works on mount and view changes`, async (t) => {
+    const previousFetch = globalThis.fetch;
+    const previousSource = globalThis.EventSource;
+    const posts = [];
+    const errors = [];
+    globalThis.EventSource = class { static CLOSED = 2; close() {} };
+    globalThis.fetch = async (input, options) => {
+      if (options?.method === "POST") posts.push(input);
+      return Response.json(options?.method === "POST" ? {} : { thread: {}, events: [] });
+    };
+    function Child({ send }) {
+      effect(() => { void send("hello").catch(error => errors.push(error.message)); }, [send]);
+      return null;
+    }
+    function App(props) { return createElement(Child, { send: useThread(props).send }); }
+    let root;
+    const render = props => createElement(StrictMode, null, createElement(App, props));
+    t.after(async () => {
+      if (root) await act(() => root.unmount());
+      globalThis.fetch = previousFetch;
+      globalThis.EventSource = previousSource;
+    });
+    await act(() => { root = create(render({ api: "/api", threadId: "A" })); });
+    assert.deepEqual(errors, []);
+    assert.ok(posts.some(url => url === "/api/threads/A/messages"));
+    await act(() => root.update(render({ api: "/api", threadId: "B" })));
+    assert.deepEqual(errors, []);
+    assert.ok(posts.some(url => url === "/api/threads/B/messages"));
+    await act(() => root.update(render({ api: "/other", threadId: "B" })));
+    assert.deepEqual(errors, []);
+    assert.ok(posts.some(url => url === "/other/threads/B/messages"));
+  });
+}

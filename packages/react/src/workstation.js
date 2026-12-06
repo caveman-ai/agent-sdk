@@ -8,7 +8,7 @@
  * snappy multi-thread coding agent workstation over `createAgentServer`.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useInsertionEffect, useRef, useState } from "react";
 import { createBatcher } from "./batch.js";
 import {
   hydrateThreadSnapshot,
@@ -71,10 +71,18 @@ export function useThread({ api, threadId, tail = 80 }) {
   batchRef.current ??= createBatcher(setState, scheduleFrame);
   const batch = batchRef.current;
 
-  useEffect(() => {
-    let cancelled = false;
+  // Commit the view identity before consumers run layout or passive effects.
+  // No state updates or DOM access belong in this phase.
+  useInsertionEffect(() => {
     const scope = { api, threadId, loadingOlder: false };
     scopeRef.current = scope;
+    return () => {
+      if (scopeRef.current === scope) scopeRef.current = null;
+    };
+  }, [api, threadId, tail]);
+
+  useEffect(() => {
+    let cancelled = false;
     setLoadingOlder(false);
     batch.cancel();
     setState({ ...THREAD_INITIAL_STATE, seenSeqs: new Set(), status: "connecting" });
@@ -132,7 +140,6 @@ export function useThread({ api, threadId, tail = 80 }) {
 
     return () => {
       cancelled = true;
-      if (scopeRef.current === scope) scopeRef.current = null;
       sourceRef.current?.close();
       sourceRef.current = null;
       batch.cancel();
