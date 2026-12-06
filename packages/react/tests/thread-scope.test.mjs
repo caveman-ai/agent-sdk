@@ -6,7 +6,7 @@ import { useThread } from "../src/workstation.js";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-async function mount(t) {
+async function mount(t, onLayout) {
   const pending = [];
   const previousFetch = globalThis.fetch;
   const previousSource = globalThis.EventSource;
@@ -23,7 +23,11 @@ async function mount(t) {
     return deferred.promise;
   };
   let view;
-  function App(props) { view = useThread(props); return null; }
+  function App(props) {
+    view = useThread(props);
+    useLayoutEffect(() => { onLayout?.(view); }, [props.api, props.threadId]);
+    return null;
+  }
   let root;
   await act(() => { root = create(createElement(App, { api: "/api", threadId: "A" })); });
   t.after(async () => {
@@ -120,7 +124,8 @@ for (const [name, effect] of [["layout effect", useLayoutEffect], ["passive effe
       }, [send]);
       return null;
     }
-    function App(props) { return createElement(Child, { send: useThread(props).send }); }
+    let view;
+    function App(props) { view = useThread(props); return createElement(Child, { send: view.send }); }
     let root;
     const render = props => createElement(StrictMode, null, createElement(App, props));
     t.after(async () => {
@@ -131,6 +136,7 @@ for (const [name, effect] of [["layout effect", useLayoutEffect], ["passive effe
     await act(() => { root = create(render({ api: "/api", threadId: "A" })); });
     assert.deepEqual(errors, []);
     assert.deepEqual(posts, ["/api/threads/A/messages"]);
+    assert.equal(view.messages.filter(message => message.optimistic).length, 1);
     await act(() => root.update(render({ api: "/api", threadId: "B" })));
     assert.deepEqual(errors, []);
     assert.deepEqual(posts, ["/api/threads/A/messages", "/api/threads/B/messages"]);
@@ -139,3 +145,54 @@ for (const [name, effect] of [["layout effect", useLayoutEffect], ["passive effe
     assert.deepEqual(posts, ["/api/threads/A/messages", "/api/threads/B/messages", "/other/threads/B/messages"]);
   });
 }
+
+for (const outcome of ["snapshot-success", "snapshot-failure", "navigate-away"]) {
+  test(`early send waits for initialization: ${outcome}`, async (t) => {
+    const previousFetch = globalThis.fetch;
+    const previousSource = globalThis.EventSource;
+    const snapshot = Promise.withResolvers();
+    const posts = [];
+    globalThis.EventSource = class { static CLOSED = 2; close() {} };
+    globalThis.fetch = async (input, options) => {
+      if (options?.method === "POST") { posts.push(input); throw new Error("send offline"); }
+      if (input.includes("/threads/A/")) return snapshot.promise;
+      return Response.json({ thread: { id: "B" }, events: [] });
+    };
+    let view, root, request;
+    function App(props) { view = useThread(props); return null; }
+    t.after(async () => {
+      if (root) await act(() => root.unmount());
+      globalThis.fetch = previousFetch;
+      globalThis.EventSource = previousSource;
+    });
+    await act(() => { root = create(createElement(App, { api: "/api", threadId: "A" })); });
+    await act(async () => { request = view.send("hello").catch(error => error); });
+    assert.equal(posts.length, 0);
+    if (outcome === "navigate-away") {
+      await act(() => root.update(createElement(App, { api: "/api", threadId: "B" })));
+      assert.equal((await request).message, "cave_react_thread_view_changed");
+      assert.equal(posts.length, 0);
+      assert.equal(view.thread.id, "B");
+      assert.equal(view.error, null);
+      snapshot.resolve(Response.json({ thread: { id: "A" }, events: [] }));
+    } else {
+      await act(async () => {
+        snapshot.resolve(outcome === "snapshot-failure" ? new Response(null, { status: 503 }) : Response.json({ thread: { id: "A" }, events: [] }));
+        await request;
+      });
+      assert.deepEqual(posts, ["/api/threads/A/messages"]);
+      assert.equal(view.error.code, "send_failed");
+      assert.equal(view.phase, "error");
+      assert.equal(view.messages.some(message => message.optimistic), false);
+    }
+  });
+}
+
+test("view-change layout pagination cannot use the previous snapshot cursor", async (t) => {
+  const app = await mount(t, view => { void view.loadOlder(); });
+  assert.equal(app.pending.length, 0);
+  await app.switch({ threadId: "B" });
+  assert.equal(app.pending.length, 0);
+  await app.switch({ api: "/other", threadId: "B" });
+  assert.equal(app.pending.length, 0);
+});

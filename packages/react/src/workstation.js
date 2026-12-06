@@ -74,15 +74,18 @@ export function useThread({ api, threadId, tail = 80 }) {
   // Commit the view identity before consumers run layout or passive effects.
   // No state updates or DOM access belong in this phase.
   useInsertionEffect(() => {
-    const scope = { api, threadId, loadingOlder: false };
+    const scope = { api, threadId, loadingOlder: false, hydrated: false };
+    scope.ready = new Promise(resolve => { scope.finishHydration = resolve; });
     scopeRef.current = scope;
     return () => {
       if (scopeRef.current === scope) scopeRef.current = null;
+      scope.finishHydration(false);
     };
   }, [api, threadId, tail]);
 
   useEffect(() => {
     let cancelled = false;
+    const scope = scopeRef.current;
     setLoadingOlder(false);
     batch.cancel();
     setState({ ...THREAD_INITIAL_STATE, seenSeqs: new Set(), status: "connecting" });
@@ -98,6 +101,8 @@ export function useThread({ api, threadId, tail = 80 }) {
         if (cancelled) return;
         newestSeq = typeof snapshot.newestSeq === "number" ? snapshot.newestSeq : 0;
         setState(hydrateThreadSnapshot(snapshot));
+        scope.hydrated = true;
+        scope.finishHydration(true);
       } catch (err) {
         if (cancelled) return;
         setState((prev) => ({
@@ -106,6 +111,8 @@ export function useThread({ api, threadId, tail = 80 }) {
           phase: "error",
           error: { code: "snapshot_failed", message: String(err) },
         }));
+        // A failed snapshot must not prevent sending a new message.
+        scope.finishHydration(true);
         return;
       }
 
@@ -148,7 +155,7 @@ export function useThread({ api, threadId, tail = 80 }) {
 
   const loadOlder = useCallback(async (limit = tail) => {
     const scope = activeScope();
-    if (!scope || !state.hasMoreBefore || state.oldestSeq === null || scope.loadingOlder) return;
+    if (!scope?.hydrated || !state.hasMoreBefore || state.oldestSeq === null || scope.loadingOlder) return;
     scope.loadingOlder = true;
     setLoadingOlder(true);
     try {
@@ -184,7 +191,9 @@ export function useThread({ api, threadId, tail = 80 }) {
     const trimmed = String(text ?? "").trim();
     if (!trimmed) throw new Error("cave_react_input_required");
     const scope = activeScope();
-    if (!scope) throw new Error("cave_react_thread_view_changed");
+    if (!scope || (!scope.hydrated && !(await scope.ready)) || scopeRef.current !== scope) {
+      throw new Error("cave_react_thread_view_changed");
+    }
     const optimisticId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const mode = options.mode ?? "follow_up";
 
