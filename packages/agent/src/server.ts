@@ -216,10 +216,36 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
 
         let unsubscribe: (() => void) | null = null;
         let keepalive: ReturnType<typeof setInterval> | null = null;
+        let closed = false;
+        let onAbort: (() => void) | null = null;
+        const buffered: Array<{ seq: number; type: string; created_at: string; data: unknown }> = [];
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          if (keepalive) clearInterval(keepalive);
+          if (onAbort) request.signal.removeEventListener("abort", onAbort);
+          unsubscribe?.();
+          unsubscribe = null;
+          buffered.length = 0;
+        };
 
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
+            onAbort = () => {
+              cleanup();
+              try {
+                controller.close();
+              } catch {
+                // Already closed.
+              }
+            };
+            request.signal.addEventListener("abort", onAbort, { once: true });
+            if (request.signal.aborted) {
+              onAbort();
+              return;
+            }
             const writeEvent = (ev: { seq: number; type: string; created_at: string; data: unknown }) => {
+              if (closed) return;
               try {
                 const idLine = !isEphemeralEvent(ev) && ev.seq > 0 ? `id: ${ev.seq}\n` : "";
                 controller.enqueue(encoder.encode(`${idLine}data: ${JSON.stringify(ev)}\n\n`));
@@ -229,59 +255,51 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
             };
 
             // Subscribe before replay so no live events are missed between replay and live stream.
-            const buffered: Array<{ seq: number; type: string; created_at: string; data: unknown }> = [];
-            let replaying = true;
-            unsubscribe = runtime.subscribe(
-              threadId,
-              (ev) => {
-                if (replaying) buffered.push(ev);
-                else writeEvent(ev);
-              },
-              { coalesceMs },
-            );
+            try {
+              let replaying = true;
+              unsubscribe = runtime.subscribe(
+                threadId,
+                (ev) => {
+                  if (replaying) buffered.push(ev);
+                  else writeEvent(ev);
+                },
+                { coalesceMs },
+              );
 
-            let maxReplayedSeq = Number.isFinite(parsedAfter) ? parsedAfter : 0;
-            if (Number.isFinite(parsedAfter)) {
-              const missed = await runtime.getEventsAfter(threadId, parsedAfter);
-              for (const ev of missed) {
-                writeEvent(ev);
-                if (ev.seq > maxReplayedSeq) maxReplayedSeq = ev.seq;
-              }
-            }
-            replaying = false;
-            for (const ev of buffered) {
-              if (!isEphemeralEvent(ev) && ev.seq <= maxReplayedSeq) continue;
-              writeEvent(ev);
-            }
-
-            keepalive = setInterval(() => {
-              try {
-                controller.enqueue(encoder.encode(": keepalive\n\n"));
-              } catch {
-                // Ignore write to closed stream.
-              }
-            }, keepaliveMs);
-            if (typeof (keepalive as { unref?: () => void }).unref === "function") {
-              (keepalive as { unref: () => void }).unref();
-            }
-
-            request.signal.addEventListener(
-              "abort",
-              () => {
-                if (keepalive) clearInterval(keepalive);
-                unsubscribe?.();
-                try {
-                  controller.close();
-                } catch {
-                  // Already closed.
+              let maxReplayedSeq = Number.isFinite(parsedAfter) ? parsedAfter : 0;
+              if (Number.isFinite(parsedAfter)) {
+                const missed = await runtime.getEventsAfter(threadId, parsedAfter);
+                if (closed) return;
+                for (const ev of missed) {
+                  writeEvent(ev);
+                  if (ev.seq > maxReplayedSeq) maxReplayedSeq = ev.seq;
                 }
-              },
-              { once: true },
-            );
+              }
+              replaying = false;
+              for (const ev of buffered) {
+                if (!isEphemeralEvent(ev) && ev.seq <= maxReplayedSeq) continue;
+                writeEvent(ev);
+              }
+              buffered.length = 0;
+
+              keepalive = setInterval(() => {
+                try {
+                  controller.enqueue(encoder.encode(": keepalive\n\n"));
+                } catch {
+                  // Ignore write to closed stream.
+                }
+              }, keepaliveMs);
+              if (typeof (keepalive as { unref?: () => void }).unref === "function") {
+                (keepalive as { unref: () => void }).unref();
+              }
+            } catch (error) {
+              if (closed) return;
+              cleanup();
+              throw error;
+            }
           },
           cancel() {
-            if (keepalive) clearInterval(keepalive);
-            unsubscribe?.();
+            cleanup();
           },
         });
 
