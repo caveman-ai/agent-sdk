@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createElement, useEffect, useLayoutEffect, StrictMode } from "react";
+import { createElement, useEffect, useLayoutEffect, useRef, StrictMode } from "react";
 import { create, act } from "react-test-renderer";
 import { useThread } from "../src/workstation.js";
 
@@ -111,7 +111,13 @@ for (const [name, effect] of [["layout effect", useLayoutEffect], ["passive effe
       return Response.json(options?.method === "POST" ? {} : { thread: {}, events: [] });
     };
     function Child({ send }) {
-      effect(() => { void send("hello").catch(error => errors.push(error.message)); }, [send]);
+      const sent = useRef(null);
+      effect(() => {
+        // The consumer owns one-send intent across development effect replays.
+        if (sent.current === send) return;
+        sent.current = send;
+        void send("hello").catch(error => errors.push(error.message));
+      }, [send]);
       return null;
     }
     function App(props) { return createElement(Child, { send: useThread(props).send }); }
@@ -124,12 +130,12 @@ for (const [name, effect] of [["layout effect", useLayoutEffect], ["passive effe
     });
     await act(() => { root = create(render({ api: "/api", threadId: "A" })); });
     assert.deepEqual(errors, []);
-    assert.ok(posts.some(url => url === "/api/threads/A/messages"));
+    assert.deepEqual(posts, ["/api/threads/A/messages"]);
     await act(() => root.update(render({ api: "/api", threadId: "B" })));
     assert.deepEqual(errors, []);
-    assert.ok(posts.some(url => url === "/api/threads/B/messages"));
+    assert.deepEqual(posts, ["/api/threads/A/messages", "/api/threads/B/messages"]);
     await act(() => root.update(render({ api: "/other", threadId: "B" })));
     assert.deepEqual(errors, []);
-    assert.ok(posts.some(url => url === "/other/threads/B/messages"));
+    assert.deepEqual(posts, ["/api/threads/A/messages", "/api/threads/B/messages", "/other/threads/B/messages"]);
   });
 }
