@@ -105,7 +105,30 @@ console.log(result.text);
 console.log(result.usage);
 ```
 
-### 2. Add fail-closed Caveman Gate approvals on sensitive tools
+### 2. Give it skills it loads when a task needs them
+
+A skill is instructions plus optional files, in the [Agent Skills](./docs/skills.mdx) format. The model sees each skill's name and description and calls `load_skill` for the rest, so the prompt stays small:
+
+```ts
+import { defineAgent, skill } from "@caveman-ai/agent";
+
+const refunds = skill({
+  name: "refunds",
+  description: "Use when a customer asks for money back.",
+  instructions: "Read policy.md, then check the order date before you offer a refund.",
+  files: { "policy.md": "Full refund within 30 days of delivery." },
+});
+
+const support = defineAgent({
+  name: "support",
+  instructions: "Answer support tickets.",
+  skills: [refunds, "./skills/shipping"], // a skill() or a folder holding SKILL.md
+});
+```
+
+The same skills reach the model in `runInProcess()` and on Caveman Cloud, where an agent with skills is published as a build (`agent.json`, `AGENT.md`, `skills/<name>/`).
+
+### 3. Add fail-closed Caveman Gate approvals on sensitive tools
 
 ```ts
 import { createMemoryGateProvider, defineAgent, runInProcess, tool } from "@caveman-ai/agent";
@@ -137,7 +160,7 @@ const result = await runInProcess({
 });
 ```
 
-### 3. Drive the Harness engine directly (`@caveman-ai/agent/harness`)
+### 4. Drive the Harness engine directly (`@caveman-ai/agent/harness`)
 
 Build a coding agent or multi-turn session directly on the open-source Harness engine:
 
@@ -215,7 +238,7 @@ Browse [`examples/README.md`](./examples/README.md) for setup and run commands.
 
 | Package | License | What it does |
 | --- | --- | --- |
-| [`@caveman-ai/agent`](./packages/agent/README.md) | Apache-2.0 | High-level Agent SDK (`defineAgent`, `tool`, `runInProcess`, `Caveman`, `Session`, `AGENT.md` build compiler, Gates, Sensors) + `@caveman-ai/agent/harness` entrypoint |
+| [`@caveman-ai/agent`](./packages/agent/README.md) | Apache-2.0 | High-level Agent SDK (`defineAgent`, `tool`, `skill`, `runInProcess`, `Caveman`, `Session`, `AGENT.md` build compiler, Gates, Sensors) + `@caveman-ai/agent/harness` entrypoint |
 | [`@caveman-ai/harness`](./packages/harness/README.md) | Apache-2.0 | Open-source Harness engine (`HarnessSession`, model-native loadouts, `LocalEnv`, `DockerEnv`, `SandboxEnv`, QuickJS code-mode `exec` + MCP, CLI) |
 | [`@caveman-ai/protocol`](./packages/protocol) | MIT | Canonical `SessionEvent`, `UserEvent`, exit codes `0..6`, and JSON schemas (`agent-build.schema.json`, `eval-file.schema.json`, `grader-registry.json`) |
 | [`@caveman-ai/evals`](./packages/evals) | MIT | 30 fail-closed TypeScript graders: deterministic assertions, tool-call checks, BLEU/ROUGE, localization F1, SSRF-pinned webhooks, and bias-guarded LLM judges |
@@ -231,7 +254,7 @@ Browse [`examples/README.md`](./examples/README.md) for setup and run commands.
 Every doc page lives in [`docs/`](./docs/) and aggregates into `docs.caveman.so/agent`:
 
 - [Overview](./docs/index.mdx) · [Quickstart](./docs/quickstart.mdx)
-- [Harness Reference](./docs/harness.mdx) · [AGENT.md &amp; Deterministic Builds](./docs/agent-md.mdx)
+- [Harness Reference](./docs/harness.mdx) · [AGENT.md &amp; Deterministic Builds](./docs/agent-md.mdx) · [Skills](./docs/skills.mdx)
 - [Sessions, Events &amp; Parking](./docs/sessions.mdx) · [Sandboxes: Local, Docker, and Cloud](./docs/sandboxes.mdx)
 - [Evals &amp; Graders](./docs/evals.mdx) · [Session Protocol v1](./docs/protocol.mdx)
 

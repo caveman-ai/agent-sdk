@@ -1,0 +1,111 @@
+A skill is a set of instructions an agent loads only when a task needs them. The agent always sees each skill's name and description; the instructions, and any files they name, enter the conversation when the model calls `load_skill`. Skills use the Agent Skills format: a folder holding `SKILL.md`.
+
+## Inline skills
+
+```ts
+import { defineAgent, skill } from "@caveman-ai/agent";
+
+const refunds = skill({
+  name: "refunds",
+  description: "Use when a customer asks for money back.",
+  instructions: "Read policy.md. Check the order date before you offer a refund.",
+  files: { "policy.md": "Full refund within 30 days of delivery.\n" },
+});
+
+const support = defineAgent({
+  name: "support",
+  instructions: "Answer support tickets.",
+  skills: [refunds, "./skills/shipping"],
+});
+```
+
+`skill()` checks the skill when you call it and throws a `CavemanError` that says what to fix. `files` maps a path inside the skill's folder to the file's text.
+
+## Skill folders
+
+A string in `skills` is the path of a folder that holds `SKILL.md`. A relative path resolves against the process's working directory.
+
+```text
+skills/shipping/
+├── SKILL.md
+└── carriers/
+    └── ups.md
+```
+
+```markdown
+---
+name: shipping
+description: Use when a parcel is late, lost or damaged.
+---
+
+Quote the carrier's estimate. Claim windows are in carriers/ups.md.
+```
+
+The frontmatter `name` must be the folder's name. Other frontmatter keys stay in the file; the SDK does not read them. Every file in the folder is part of the skill.
+
+## How the model loads a skill
+
+A run adds a skills index after the agent's instructions:
+
+```text
+# Skills
+
+Skills hold instructions for particular tasks. Before a task that a skill's description matches, call load_skill with the skill's name and follow what it returns. A skill's instructions may name other files of the skill: load one with load_skill, giving its path as resource.
+
+- refunds: Use when a customer asks for money back.
+- shipping: Use when a parcel is late, lost or damaged.
+```
+
+It also adds one tool, `load_skill`:
+
+| Input | Returns |
+|---|---|
+| `{ "name": "refunds" }` | The skill's `SKILL.md` |
+| `{ "name": "refunds", "resource": "policy.md" }` | `policy.md` from the skill's folder |
+
+`load_skill` returns only files of the skill, read when the run starts. An unknown skill, an unknown file or a path that leaves the folder returns an error the model reads. The index is the same on every turn, so the prompt prefix stays cached. An agent with no skills gets no index and no `load_skill` tool.
+
+| Where it runs | Skills |
+|---|---|
+| `runInProcess()`, `createInProcessBackend()` | Loaded as above |
+| Caveman Cloud | The agent gets its skills the same way: an index and `load_skill`. An installation that does not run skills yet lists `skills` in the agent's `build.blocked_by` |
+| `new Caveman()` without an API key | Refused: the local runtime it starts does not load skills yet |
+
+## Limits
+
+| What | Limit |
+|---|---|
+| `name` | 1 to 64 lowercase letters, digits and `-`, starting with a letter or digit; once per agent |
+| `description` | Required, at most 1024 characters |
+| Files | UTF-8 text inside the skill's folder: relative paths, no `..`, no absolute paths, no symlinks; at most 2 MiB each |
+| Skills per agent | 128 |
+
+## Builds
+
+`compileAgentDefinition()` writes each skill to `skills/<name>/` in the build: for an inline skill, a `SKILL.md` made from its name, description and instructions, and its files; for a folder, its files byte for byte. `agent.json` lists them:
+
+```json
+"skills": [
+  { "name": "refunds", "path": "skills/refunds/SKILL.md" },
+  { "name": "shipping", "path": "skills/shipping/SKILL.md" }
+]
+```
+
+`compileAgentFolder()` reads every folder under `skills/` that holds a `SKILL.md`. See [AGENT.md & Builds](./agent-md.mdx).
+
+## Deploy to Caveman Cloud
+
+From code, pass the agent to a Cloud session. An agent with skills is published as a build (`agent.json`, `AGENT.md` and its skill folders); an agent without skills is published as its agent file, as before.
+
+```ts
+import { Caveman } from "@caveman-ai/agent";
+
+const cave = new Caveman({ apiKey: process.env.CAVEMAN_API_KEY });
+const result = await cave.run({ agent: support, task: "Order 4411 arrived broken." });
+```
+
+From a folder, put each skill in `skills/<name>/` next to `AGENT.md` and deploy it with [`cvm`](/docs/sdk/cli):
+
+```bash
+cvm deploy ./support --budget 1
+```

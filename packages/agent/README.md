@@ -43,6 +43,25 @@ const result = await runInProcess({
 console.log(result.text, result.usage);
 ```
 
+## Skills
+
+Give an agent skills: instructions it loads with the `load_skill` tool only when a task matches a skill's description.
+
+```ts
+import { defineAgent, skill } from "@caveman-ai/agent";
+
+const refunds = skill({
+  name: "refunds",
+  description: "Use when a customer asks for money back.",
+  instructions: "Read policy.md, then check the order date before you offer a refund.",
+  files: { "policy.md": "Full refund within 30 days of delivery." },
+});
+
+const support = defineAgent({ name: "support", instructions: "Answer support tickets.", skills: [refunds, "./skills/shipping"] });
+```
+
+A string is a folder holding `SKILL.md`. See [Skills](../../docs/skills.mdx).
+
 ## Direct Harness entrypoint (`@caveman-ai/agent/harness`)
 
 Need full control over multi-turn sessions, model-native loadouts (`app-gpt`, `app-claude`, `app-general`), MCP code-mode cells, or `LocalEnv` / `DockerEnv` / `SandboxEnv`? Import directly from `@caveman-ai/agent/harness`:
@@ -104,7 +123,7 @@ await following;
 
 - **Model-native Harness loadouts.** `computer: "full"` or `"readonly"` selects `appLoadoutFor(model)` automatically (`app-gpt` Codex `exec` surface for GPT on Responses API; `app-claude` compact surface + 270 s cache keepalive for Claude).
 - **Lean non-coding agents.** `computer: "none"` (the default for code-defined agents) sends only your declared instructions and tools — no shell or file tools in every request.
-- **Byte-stable prefixes.** `compileAgentDefinition()` / `agentFileText()` emit identical bytes and a deterministic SHA-256 digest so prompt caches stay warm across turns.
+- **Byte-stable prefixes.** `compileAgentDefinition()` / `agentFileText()` emit identical bytes and a deterministic SHA-256 digest (a `caveman.agent.build.v1` `agent.json`) so prompt caches stay warm across turns. Skill bodies stay out of the prompt until the model loads them.
 - **Fail-closed Gates & allowlisted env.** Mark any tool `{ gate: { risk: "high" } }` to require explicit approval before execution. Subprocesses and stdio MCP servers run with explicit allowlists (`inheritEnv: false`).
 
 ## Examples & docs

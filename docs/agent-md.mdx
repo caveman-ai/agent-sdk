@@ -1,4 +1,4 @@
-An agent build is either a folder containing `AGENT.md` or a TypeScript `AgentDefinition`. Both compile to the same deterministic `agent.json` manifest and SHA-256 digest (`packages/agent/src/build.ts`).
+An agent build is either a folder containing `AGENT.md` or a TypeScript `AgentDefinition`. Both compile to the same deterministic `agent.json` manifest, of the open contract `caveman.agent.build.v1` (`@caveman-ai/protocol/schemas/agent-build.schema.json`), and the same SHA-256 digest (`packages/agent/src/build.ts`). Caveman Cloud stores a build as one agent version.
 
 ## Folder layout
 
@@ -7,13 +7,16 @@ triage/
 ├── AGENT.md                  # YAML frontmatter + instructions
 ├── skills/
 │   └── refunds/
-│       └── SKILL.md          # Skill loaded lazily on activation
+│       ├── SKILL.md          # Skill: frontmatter name + description, then instructions
+│       └── policy.md         # A file the skill's instructions name
 ├── agents/
 │   └── security/
 │       └── AGENT.md          # Subagent definition
 └── evals/
     └── basic.eval.json       # Eval file gated in CI
 ```
+
+A build holds `AGENT.md`, every folder under `skills/` that holds a `SKILL.md`, every folder under `agents/` that holds an `AGENT.md`, and `evals/*.eval.{json,yaml,yml}`. Other files in the folder are not part of the build. See [Skills](./skills.mdx).
 
 ## Frontmatter keys
 
@@ -32,22 +35,45 @@ budgets:
 Classify the ticket and check refund eligibility before replying.
 ```
 
-| Key | Allowed values | Notes |
+| Key | Allowed values | In `agent.json` |
 |---|---|---|
-| `name` | `[A-Za-z0-9._-]{1,100}` | Defaults to the folder name if omitted |
-| `engine` | `caveman`, `claude-agent`, `codex` | Defaults to `caveman` |
-| `model` | `fast`, `base`, `frontier`, `auto`, or exact model ID | Model class resolves within the configured provider |
-| `computer` | `none`, `readonly`, `code`, `linux` | `none` strips all coding tools to keep the prompt prefix small |
-| `connectors` | List or map of org connector names | Names only; credentials never enter a build |
+| `name` | `[A-Za-z0-9._-]{1,100}` | `name`; the folder name if omitted |
+| `description` | At most 500 characters | `description` |
+| `engine` | `caveman`, `claude-agent`, `codex` | `loop.engine` |
+| `model` | `fast`, `base`, `frontier`, `auto`, or exact model ID | `model` |
+| `computer` | `none`, `readonly`, `code`, `full` (or `linux`) | `sandbox.tier`: `none`, `code`, or `linux` for anything else or when omitted |
+| `tools` | Built-in tool names, or `{type: custom, name, description, input_schema}` | `tools` (`builtin` or `caller`) |
+| `connectors` | List or map of org connector names | `connectors` (always a map); names only, credentials never enter a build |
+| `secrets`, `budgets`, `drives`, `output_schema`, `schedules`, `channels`, `subagents` | As the contract describes | Copied as written |
 
 ## Compile from code or CLI
 
 ```ts
-import { compileAgentFolder } from "@caveman-ai/agent";
+import { compileAgentDefinition, compileAgentFolder, defineAgent, skill } from "@caveman-ai/agent";
 
-const build = compileAgentFolder("./triage");
-console.log(build.digest);
+const fromFolder = compileAgentFolder("./triage");
+
+const fromCode = compileAgentDefinition(
+  defineAgent({
+    name: "triage",
+    instructions: "Route support requests.",
+    skills: [skill({ name: "refunds", description: "Use when a customer asks for money back.", instructions: "Refund within 30 days." })],
+  }),
+);
+console.log(fromCode.digest, fromCode.manifest.sandbox.tier, Object.keys(fromCode.files));
 ```
+
+A build result holds:
+
+| Field | What |
+|---|---|
+| `manifest` | `agent.json` as an object |
+| `manifestJson` | `agent.json`'s text |
+| `digest` | SHA-256 of `agent.json` |
+| `files` | Every file's text by path, `agent.json` first: what Cloud takes as `build.files` |
+| `totalBytes` | Bytes of every file but `agent.json` |
+
+An agent defined in code writes `AGENT.md` with `agentFileText()` and each skill as `skills/<name>/`. A folder holding those files compiles to the same digest.
 
 From the terminal using [`cvm`](/docs/sdk/cli):
 
@@ -56,6 +82,8 @@ cvm agent build ./triage
 cvm deploy ./triage --budget 2
 ```
 
+`compileAgentFolder()` does not build code tools (`tools/*.ts`, `tools/*.py`); it refuses a folder that has them. Build such a folder with `cvm agent build`.
+
 ## Determinism rules
 
-Files are sorted bytewise by path and no timestamps, local paths, or git commits enter `agent.json`. Symlinks and non-UTF-8 files are rejected. Two identical folders always produce the exact same SHA-256 digest.
+Files are sorted bytewise by path and no timestamps, local paths, or git commits enter `agent.json`. Symlinks and files that are not UTF-8 text are refused. Two identical folders always produce the exact same SHA-256 digest.
