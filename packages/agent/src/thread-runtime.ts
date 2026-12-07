@@ -21,7 +21,6 @@ import {
   type ExecEnv,
   type GateConfig,
   type GateProvider,
-  type GateRule,
   type HarnessModel,
   type HarnessStreamFn,
   type ParetoRouter,
@@ -30,9 +29,9 @@ import {
 } from "@caveman-ai/harness";
 import { Agents } from "@caveman-ai/sdk/agents";
 import type { AgentDefinition } from "./agent.ts";
-import { agentFileText } from "./agent.ts";
-import { startCloud } from "./cloud.ts";
+import { publishedAgentOf, startCloud } from "./cloud.ts";
 import { LiveEventCoalescer } from "./coalescer.ts";
+import { inProcessSurface } from "./inprocess.ts";
 import type { Transport } from "./session.ts";
 import {
   MemoryThreadStore,
@@ -851,6 +850,9 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
   }
 
   const sessions = new Map<string, LiveEntry>();
+  const disallowed = new Set(options.agent?.disallowedTools ?? []);
+  // Once per backend: its skills are read now, so an agent whose skills cannot be read fails here, not mid-thread.
+  const surface = inProcessSurface(options.agent, { disallowed });
 
   const resolveModelAndStream = (spec: string | HarnessModel): { model: HarnessModel; stream: HarnessStreamFn; modelKey: string; provider: string } => {
     if (typeof spec !== "string") {
@@ -893,42 +895,9 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
     loadout: ReturnType<typeof selectLoadout>;
     initialMessages?: readonly unknown[];
   }): HarnessSession => {
-    const disallowed = new Set(options.agent?.disallowedTools ?? []);
-    const customTools = (options.agent?.tools ?? [])
-      .filter((t): t is Exclude<typeof t, string> => typeof t !== "string")
-      .filter((t) => !disallowed.has(t.name));
-
-    const tools = customTools.map((t) => ({
-      name: t.name,
-      label: t.name,
-      description: t.description,
-      parameters: t.inputSchema as any,
-      execute: async (_id: string, p: any) => {
-        const res = await t.call(p);
-        return { content: [{ type: "text" as const, text: res.content }], details: { isError: res.isError } };
-      },
-    }));
-
-    const toolGateRules: GateRule[] = customTools
-      .filter((t) => t.gate !== undefined)
-      .map((t) => ({
-        tool: t.name,
-        ...(t.gate!.action === undefined ? {} : { action: t.gate!.action }),
-        ...(t.gate!.risk === undefined ? {} : { risk: t.gate!.risk }),
-        ...(t.gate!.summary === undefined
-          ? {}
-          : {
-              summary:
-                typeof t.gate!.summary === "function"
-                  ? (call) => (t.gate!.summary as (input: unknown) => string)(call.args)
-                  : t.gate!.summary,
-            }),
-        ...(t.gate!.when === undefined ? {} : { when: (call) => t.gate!.when!(call.args) }),
-      }));
-
     const baseGate = options.agent?.gate;
     const overrideGate = options.gate;
-    const mergedRules = [...toolGateRules, ...(baseGate?.rules ?? []), ...(overrideGate?.rules ?? [])];
+    const mergedRules = [...surface.gateRules, ...(baseGate?.rules ?? []), ...(overrideGate?.rules ?? [])];
     const mergedProvider = options.gateProvider ?? overrideGate?.provider ?? baseGate?.provider;
     const requireAll = overrideGate?.requireAll ?? baseGate?.requireAll ?? false;
     const gate: GateConfig | undefined =
@@ -942,7 +911,7 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
           }
         : undefined;
 
-    const declaredToolNames = new Set(tools.map((t) => t.name));
+    const declaredToolNames = new Set(surface.tools.map((t) => t.name));
     const seedMessages =
       params.initialMessages && params.initialMessages.length > 0
         ? portableMessages(params.initialMessages, declaredToolNames)
@@ -954,8 +923,8 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
       loadout: params.loadout,
       model: params.model,
       stream: params.stream,
-      instructions: options.agent?.instructions,
-      tools,
+      instructions: surface.instructions,
+      tools: surface.tools,
       ...(seedMessages === undefined ? {} : { messages: seedMessages }),
       ...(gate === undefined ? {} : { gate }),
       ...(disallowed.size === 0
@@ -1336,7 +1305,7 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
         ? undefined
         : typeof options.agent === "string"
           ? { ref: options.agent }
-          : { name: options.agent.name ?? "agent", file: agentFileText(options.agent) };
+          : publishedAgentOf(options.agent);
     const transport = await startCloud(client, {
       agent,
       repo: options.repo,
