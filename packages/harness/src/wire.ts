@@ -109,6 +109,7 @@ export const WireSchema = Type.Object({
     thinking_history: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("latest")])),
     keepalive_s: Type.Optional(Type.Integer({ minimum: 60, maximum: 290 })),
     keepalive_max: Type.Optional(Type.Integer({ minimum: 1, maximum: 60 })),
+    idle_keepalive_max: Type.Optional(Type.Integer({ minimum: 0, maximum: 60 })),
     thread: Type.Optional(Type.Boolean()),
   }, strict)),
 }, strict);
@@ -125,6 +126,7 @@ export interface AnthropicWire {
   thinking_history?: "latest";
   keepalive_s?: number;
   keepalive_max?: number;
+  idle_keepalive_max?: number;
   thread?: boolean;
 }
 
@@ -213,7 +215,8 @@ export function normalizeWire(raw: RawWire | undefined, fail: (message: string) 
       if (wire.cache_retention !== "short") fail("wire.anthropic.keepalive_s refreshes the 5-minute cache: it needs wire.cache_retention short");
       anthropic.keepalive_s = source.keepalive_s;
       if (source.keepalive_max !== undefined && source.keepalive_max !== 12) anthropic.keepalive_max = source.keepalive_max;
-    } else if (source.keepalive_max !== undefined) fail("wire.anthropic.keepalive_max needs keepalive_s");
+      if (source.idle_keepalive_max !== undefined && source.idle_keepalive_max !== 4) anthropic.idle_keepalive_max = source.idle_keepalive_max;
+    } else if (source.keepalive_max !== undefined || source.idle_keepalive_max !== undefined) fail("wire.anthropic.keepalive_max needs keepalive_s");
     if (source.thread === true) {
       if (anthropic.thinking_history === "latest") fail("wire.anthropic.thread: thinking_history latest rewrites earlier messages, so no request extends a thread");
       anthropic.thread = true;

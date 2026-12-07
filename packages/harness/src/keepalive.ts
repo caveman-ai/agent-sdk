@@ -28,6 +28,8 @@ export interface KeepAliveUsage {
 export interface KeepAliveOptions {
   intervalMs: number;
   maxPerGap: number;
+  /** Lower per-gap ping cap applied while the session is idle between user turns (defaults to `maxPerGap`). */
+  idleMaxPerGap?: number;
   /** The fetch every request (and every ping) goes through. */
   base: typeof fetch;
   onPing: (usage: KeepAliveUsage | undefined, latencyMs: number, error?: string) => void;
@@ -51,6 +53,7 @@ export class CacheKeepAlive {
   #last: Remembered | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #pings = 0;
+  #idle = false;
   #closed = false;
 
   constructor(options: KeepAliveOptions) {
@@ -60,6 +63,21 @@ export class CacheKeepAlive {
   /** Pings sent since the last real request. */
   get pingsInGap(): number {
     return this.#pings;
+  }
+
+  /** Switches between active-turn (`maxPerGap`) and between-turn idle (`idleMaxPerGap`) ping caps. */
+  setIdle(idle: boolean): void {
+    this.#idle = idle;
+    if (idle && this.#pings >= this.#limit() && this.#timer !== undefined) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+  }
+
+  #limit(): number {
+    return this.#idle && this.#options.idleMaxPerGap !== undefined
+      ? Math.min(this.#options.maxPerGap, this.#options.idleMaxPerGap)
+      : this.#options.maxPerGap;
   }
 
   readonly fetch: typeof fetch = (input, init) => {
@@ -102,14 +120,14 @@ export class CacheKeepAlive {
   #arm(): void {
     if (this.#timer !== undefined) clearTimeout(this.#timer);
     this.#timer = undefined;
-    if (this.#closed || this.#last === undefined || this.#pings >= this.#options.maxPerGap) return;
+    if (this.#closed || this.#last === undefined || this.#pings >= this.#limit()) return;
     this.#timer = setTimeout(() => void this.#ping(), this.#options.intervalMs);
     (this.#timer as { unref?: () => void }).unref?.();
   }
 
   async #ping(): Promise<void> {
     const last = this.#last;
-    if (this.#closed || last === undefined || this.#pings >= this.#options.maxPerGap) return;
+    if (this.#closed || last === undefined || this.#pings >= this.#limit()) return;
     this.#pings++;
     const started = performance.now();
     this.#arm();
