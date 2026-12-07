@@ -82,7 +82,9 @@ cvm agent build ./triage
 cvm deploy ./triage --budget 2
 ```
 
-`compileAgentFolder()` does not build code tools (`tools/*.ts`, `tools/*.py`); it refuses a folder that has them. Build such a folder with `cvm agent build`.
+`compileAgentFolder()` does not build code tools (`.ts`, `.js`, `.py` and the like anywhere under `tools/`); it refuses a folder that has them, or whose `tools/` is a symlink. Build such a folder with `cvm agent build`.
+
+Both compilers check the finished `agent.json` against the contract's schema and refuse a build that does not match it, with a `build_invalid` error naming the field, for example `agent.json: connectors.linear.tools must be array`.
 
 ## Determinism rules
 

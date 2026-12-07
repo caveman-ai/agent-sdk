@@ -10,7 +10,10 @@
 
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, join, resolve } from "node:path";
+
+import { Ajv2020, type ErrorObject, type ValidateFunction } from "ajv/dist/2020.js";
 
 import { agentFileText, type AgentDefinition } from "./agent.ts";
 import {
@@ -197,6 +200,38 @@ function agentFields(text: string, shown: string): Fields {
   };
 }
 
+let validateManifest: ValidateFunction | undefined;
+
+/** A JSON pointer into agent.json as a field path: `/connectors/linear/tools` is `connectors.linear.tools`. */
+function fieldOf(pointer: string): string {
+  const path = pointer
+    .split("/")
+    .slice(1)
+    .map((part) => part.replaceAll("~1", "/").replaceAll("~0", "~"))
+    .map((part) => (/^\d+$/.test(part) ? `[${part}]` : /^[A-Za-z_][A-Za-z0-9_-]*$/.test(part) ? `.${part}` : `[${JSON.stringify(part)}]`))
+    .join("");
+  return path.startsWith(".") ? path.slice(1) : path;
+}
+
+/**
+ * Refuses agent.json unless it matches the contract's schema, as @caveman-ai/protocol ships it: Caveman Cloud
+ * refuses such a build at upload, so it is refused here first, by the field that breaks it.
+ */
+function checkManifest(manifest: AgentBuildManifest): void {
+  validateManifest ??= new Ajv2020({ strict: false, allErrors: true }).compile(
+    createRequire(import.meta.url)("@caveman-ai/protocol/schemas/agent-build.schema.json") as object,
+  );
+  if (validateManifest(manifest)) return;
+  // The deepest error names the field; oneOf and if/then add their own summaries at its parents.
+  const depth = (error: ErrorObject) => error.instancePath.split("/").length;
+  const worst = (validateManifest.errors ?? []).reduce<ErrorObject | undefined>((a, b) => (a === undefined || depth(b) > depth(a) ? b : a), undefined);
+  if (worst === undefined) throw invalid("agent.json does not match agent-build.schema.json.");
+  const field = fieldOf(worst.instancePath);
+  const extra = (worst.params as { additionalProperty?: string }).additionalProperty;
+  const why = extra === undefined ? worst.message : `has the key ${JSON.stringify(extra)}, which the contract does not name`;
+  throw invalid(`agent.json: ${field === "" ? "the manifest" : field} ${why} (agent-build.schema.json).`);
+}
+
 /** The build of `agentFile` and the folders around it: agent.json, its digest, and every file. */
 function assemble(
   agentFile: string,
@@ -259,6 +294,7 @@ function assemble(
     ...(fields.channels === undefined ? {} : { channels: fields.channels }),
     files,
   };
+  checkManifest(manifest);
   const manifestJson = JSON.stringify(manifest, null, 2) + "\n";
   return {
     manifest,
@@ -287,12 +323,15 @@ export function compileAgentDefinition(def: AgentDefinition): AgentBuildResult {
  */
 export function compileAgentFolder(dirPath: string): AgentBuildResult {
   const root = resolve(dirPath);
+  // Only a path that is not there is missing: any other failure (no permission, say) stops the build, so nothing is
+  // left out of it unseen.
   const kind = (path: string) => {
     try {
-      const st = lstatSync(join(root, path));
+      const st = lstatSync(path === "" ? root : join(root, path));
       return st.isSymbolicLink() ? "link" : st.isDirectory() ? "folder" : st.isFile() ? "file" : "other";
-    } catch {
-      return "none";
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "none";
+      throw error;
     }
   };
   const refuseLink = (path: string) => {
@@ -300,6 +339,7 @@ export function compileAgentFolder(dirPath: string): AgentBuildResult {
   };
   const children = (path: string) => (kind(path) === "folder" ? readdirSync(join(root, path)).sort(bytewise) : []);
 
+  if (kind("") !== "folder") throw invalid(kind("") === "none" ? `${root} does not exist.` : `${root} is not a folder; name the folder that holds AGENT.md.`);
   if (kind("AGENT.md") !== "file") throw invalid(kind("AGENT.md") === "none" ? `Missing AGENT.md in ${root}` : "AGENT.md must be a regular file: the agent file.");
   if (lstatSync(join(root, "AGENT.md")).size > BUILD_FILE_MAX_BYTES) throw invalid(`AGENT.md is over ${BUILD_FILE_MAX_BYTES} bytes (2 MiB).`);
   const agentFile = textOf(readFileSync(join(root, "AGENT.md")), "AGENT.md");
@@ -318,6 +358,8 @@ export function compileAgentFolder(dirPath: string): AgentBuildResult {
     const path = `agents/${name}`;
     refuseLink(path);
     if (kind(path) !== "folder" || kind(`${path}/AGENT.md`) === "none") continue;
+    refuseLink(`${path}/AGENT.md`);
+    if (kind(`${path}/AGENT.md`) !== "file") throw invalid(`${path}/AGENT.md must be a regular file: the subagent's agent file.`);
     if (!NAME.test(name)) throw invalid(`${path}/: a subagent's folder name is its name: 1 to 100 letters, digits, ".", "_" or "-". Rename the folder.`);
     subagents.push({ name, files: readTextTree(join(root, path), path) });
   }
@@ -332,10 +374,20 @@ export function compileAgentFolder(dirPath: string): AgentBuildResult {
     evals.push({ path, text: textOf(readFileSync(join(root, path)), path) });
   }
 
-  // Code in tools/ is a code tool, which runs in Cloud's interpreter sandbox. Building one is cvm's to do: refusing it
-  // here beats a build that silently lacks the tool.
-  const code = children("tools").find((name) => CODE.test(name));
-  if (code !== undefined) throw invalid(`tools/${code} is a code tool, which compileAgentFolder does not build. Build this folder with cvm agent build.`);
+  // Code anywhere under tools/ is a code tool, which runs in Cloud's interpreter sandbox. Building one is cvm's to do:
+  // refusing it here beats a build that silently lacks the tool. A symlink there could hide one, so it is refused too.
+  const findCode = (path: string): string | undefined => {
+    refuseLink(path);
+    for (const name of children(path)) {
+      const child = `${path}/${name}`;
+      refuseLink(child);
+      const found = kind(child) === "folder" ? findCode(child) : CODE.test(name) ? child : undefined;
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  const code = findCode("tools");
+  if (code !== undefined) throw invalid(`${code} is a code tool, which compileAgentFolder does not build. Build this folder with cvm agent build.`);
 
   return assemble(agentFile, basename(root), skills, subagents, evals);
 }

@@ -83,8 +83,12 @@ export function textOf(bytes: Uint8Array, shown: string): string {
   } catch {
     throw new CavemanError("build_file_invalid", `${shown} is not UTF-8 text; an agent build holds text files only.`);
   }
-  if (text.includes("\0")) throw new CavemanError("build_file_invalid", `${shown} holds a NUL byte; an agent build holds text files only.`);
+  refuseNul(text, shown);
   return text;
+}
+
+function refuseNul(text: string, shown: string): void {
+  if (text.includes("\0")) throw new CavemanError("build_file_invalid", `${shown} holds a NUL byte; an agent build holds text files only.`);
 }
 
 /**
@@ -168,8 +172,12 @@ function skillFrontmatter(text: string, shown: string): Record<string, unknown> 
   return value as Record<string, unknown>;
 }
 
-/** A SKILL.md's size: not empty, and at most SKILL_FILE_MAX_BYTES. */
-function checkSkillFileSize(text: string, shown: string): void {
+/**
+ * The checks every SKILL.md gets, read from a folder or written from `skill()`: text with no NUL byte, not empty, and
+ * at most SKILL_FILE_MAX_BYTES with its frontmatter.
+ */
+function checkSkillFile(text: string, shown: string): void {
+  refuseNul(text, shown);
   const bytes = Buffer.byteLength(text);
   if (bytes === 0) throw invalid(`${shown} is empty; it holds the skill's frontmatter and instructions.`);
   if (bytes > SKILL_FILE_MAX_BYTES) throw invalid(`${shown} is ${bytes} bytes; a SKILL.md is at most ${SKILL_FILE_MAX_BYTES} bytes (1 MiB).`);
@@ -198,7 +206,7 @@ function checkSkill(definition: SkillDefinition): Skill {
     if (!isContainedPath(path)) {
       throw invalid(`The skill "${name}": the file ${JSON.stringify(path)} must stay inside the skill: a relative path with / between folders, no "..", "." or empty part, no backslash and no control character.`);
     }
-    if (path.toLowerCase() === "skill.md") throw invalid(`The skill "${name}": SKILL.md is written from its name, description and instructions; give the file ${JSON.stringify(path)} another name.`);
+    if (path.split("/")[0]!.toLowerCase() === "skill.md") throw invalid(`The skill "${name}": SKILL.md is written from its name, description and instructions; give the file ${JSON.stringify(path)} another name.`);
     const parent = paths.find((other) => path.startsWith(`${other}/`));
     if (parent !== undefined) throw invalid(`The skill "${name}": ${JSON.stringify(parent)} is a file, so it cannot also be the folder of ${JSON.stringify(path)}.`);
     const text = given[path];
@@ -207,7 +215,9 @@ function checkSkill(definition: SkillDefinition): Skill {
     if (Buffer.byteLength(text) > BUILD_FILE_MAX_BYTES) throw invalid(`The skill "${name}": the file ${JSON.stringify(path)} is over ${BUILD_FILE_MAX_BYTES} bytes (2 MiB).`);
     files[path] = text;
   }
-  return Object.freeze({ name, description, instructions: definition.instructions, files: Object.freeze(files) });
+  const checked: Skill = Object.freeze({ name, description, instructions: definition.instructions, files: Object.freeze(files) });
+  checkSkillFile(skillFileText(checked), `The skill "${name}"'s SKILL.md`);
+  return checked;
 }
 
 /**
@@ -234,9 +244,7 @@ export function skillFileText(skill: Skill): string {
 
 function inlineSkill(definition: SkillDefinition): ResolvedSkill {
   const checked = checkSkill(definition);
-  const main = skillFileText(checked);
-  checkSkillFileSize(main, `The skill "${checked.name}"'s SKILL.md`);
-  const files = [{ path: "SKILL.md", text: main }, ...Object.entries(checked.files).map(([path, text]) => ({ path, text }))];
+  const files = [{ path: "SKILL.md", text: skillFileText(checked) }, ...Object.entries(checked.files).map(([path, text]) => ({ path, text }))];
   return { name: checked.name, description: checked.description, files: files.sort((a, b) => bytewise(a.path, b.path)) };
 }
 
@@ -248,7 +256,8 @@ export function readSkillFolder(dir: string, shown: string): ResolvedSkill {
   let st;
   try {
     st = lstatSync(dir);
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     throw new CavemanError("skill_not_found", `The skill folder ${shown} does not exist.`);
   }
   if (st.isSymbolicLink()) throw invalid(`${shown} is a symlink; name the skill's folder itself.`);
@@ -258,7 +267,7 @@ export function readSkillFolder(dir: string, shown: string): ResolvedSkill {
   const files = readTextTree(dir, shown);
   const main = files.find((file) => file.path === "SKILL.md");
   if (main === undefined) throw invalid(`${shown} holds no SKILL.md; a skill is a folder that holds SKILL.md.`);
-  checkSkillFileSize(main.text, `${shown}/SKILL.md`);
+  checkSkillFile(main.text, `${shown}/SKILL.md`);
   const front = skillFrontmatter(main.text, `${shown}/SKILL.md`);
   if (front.name === undefined || front.name === null) throw invalid(`${shown}/SKILL.md names no skill: add name: ${folder} to its frontmatter.`);
   if (front.name !== folder) {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -93,9 +93,18 @@ test("skill() refuses bad names, descriptions and instructions in plain words", 
   // Characters are counted as the runtime counts them (UTF-16 code units): 513 emoji are 1026.
   assert.throws(() => skill({ ...base, description: "😀".repeat(513) }), /description of 1026 characters/);
   assert.doesNotThrow(() => skill({ ...base, description: "x".repeat(1024) }));
+});
+
+test("skill() checks its SKILL.md as written, frontmatter included, as a folder's is checked", () => {
+  const base = { name: "refunds", description: "Use for refunds.", instructions: "Do it." };
+  assert.throws(() => skill({ ...base, instructions: "Step one.\0Step two." }), /The skill "refunds"'s SKILL.md holds a NUL byte/);
+  // SKILL.md is the frontmatter, a blank line, the instructions and a line end: fill it to exactly 1 MiB.
+  const head = Buffer.byteLength('---\nname: "refunds"\ndescription: "Use for refunds."\n---\n\n') + 1;
+  const exact = skill({ ...base, instructions: "x".repeat(1024 * 1024 - head) });
+  assert.equal(Buffer.byteLength(compileAgentDefinition(defineAgent({ name: "support", instructions: "Help.", skills: [exact] })).files["skills/refunds/SKILL.md"]!), 1024 * 1024);
   assert.throws(
-    () => compileAgentDefinition(defineAgent({ name: "support", instructions: "Help.", skills: [skill({ ...base, instructions: "x".repeat(1024 * 1024) })] })),
-    /The skill "refunds"'s SKILL.md is \d+ bytes; a SKILL.md is at most 1048576 bytes \(1 MiB\)/,
+    () => skill({ ...base, instructions: "x".repeat(1024 * 1024 - head + 1) }),
+    /The skill "refunds"'s SKILL.md is 1048577 bytes; a SKILL.md is at most 1048576 bytes \(1 MiB\)/,
   );
   assert.throws(() => skill({ ...base, instructions: " \n" }), /The skill "refunds" needs instructions/);
 });
@@ -105,7 +114,10 @@ test("skill() keeps every file inside the skill", () => {
   for (const path of ["../policy.md", "/etc/passwd", "a//b.md", "a\\b.md", "./policy.md", "docs/../../x", "docs/", "line\nbreak"]) {
     assert.throws(() => skill({ ...base, files: { [path]: "x" } }), /must stay inside the skill/, JSON.stringify(path));
   }
-  assert.throws(() => skill({ ...base, files: { "SKILL.md": "x" } }), /SKILL.md is written from its name, description and instructions/);
+  for (const path of ["SKILL.md", "skill.md", "SKILL.md/notes.md", "Skill.MD/a/b.md"]) {
+    assert.throws(() => skill({ ...base, files: { [path]: "x" } }), /SKILL.md is written from its name, description and instructions/, path);
+  }
+  assert.doesNotThrow(() => skill({ ...base, files: { "docs/SKILL.md": "x" } }));
   assert.throws(() => skill({ ...base, files: { docs: "x", "docs/a.md": "y" } }), /"docs" is a file, so it cannot also be the folder of "docs\/a.md"/);
   assert.throws(() => skill({ ...base, files: { "a.md": "x\0y" } }), /NUL character/);
   const ok = skill({ ...base, files: { "b.md": "b", "a/c.md": "c" } });
@@ -313,6 +325,62 @@ test("compileAgentFolder refuses a mismatched skill, a symlink and a code tool",
     assert.throws(() => compileAgentFolder(dir), /tools\/lookup.ts is a code tool, which compileAgentFolder does not build/);
   });
   withTemp((dir) => assert.throws(() => compileAgentFolder(dir), /Missing AGENT.md/));
+});
+
+test("compileAgentFolder refuses code tools under tools/ at any depth, and a symlinked tools folder", () => {
+  withTemp((dir) => {
+    writeFiles(dir, { "AGENT.md": "---\nname: triage\n---\nRoute.\n", "tools/README.md": "Not code.\n" });
+    assert.doesNotThrow(() => compileAgentFolder(dir));
+    writeFiles(dir, { "tools/billing/lookup.ts": "export default 1;\n" });
+    assert.throws(() => compileAgentFolder(dir), /tools\/billing\/lookup.ts is a code tool, which compileAgentFolder does not build/);
+  });
+  withTemp((dir) => {
+    writeFiles(dir, { "AGENT.md": "---\nname: triage\n---\nRoute.\n", "shared/lookup.ts": "export default 1;\n" });
+    symlinkSync(join(dir, "shared"), join(dir, "tools"));
+    assert.throws(() => compileAgentFolder(dir), /tools is a symlink/);
+  });
+});
+
+test("compileAgentFolder keeps a subagent only when its AGENT.md is a regular file", () => {
+  withTemp((dir) => {
+    writeFiles(dir, { "AGENT.md": "---\nname: triage\n---\nRoute.\n", "agents/security/AGENT.md/notes.md": "x\n" });
+    assert.throws(() => compileAgentFolder(dir), /agents\/security\/AGENT.md must be a regular file/);
+  });
+});
+
+test("compileAgentFolder stops on a folder it cannot read instead of leaving its skills out", { skip: process.getuid?.() === 0 ? "root reads every folder" : false }, () => {
+  withTemp((dir) => {
+    writeFiles(dir, {
+      "AGENT.md": "---\nname: triage\n---\nRoute.\n",
+      "skills/refunds/SKILL.md": "---\nname: refunds\ndescription: x\n---\n",
+    });
+    chmodSync(join(dir, "skills"), 0o600); // listable, not enterable
+    try {
+      assert.throws(() => compileAgentFolder(dir), (error: NodeJS.ErrnoException) => error.code === "EACCES");
+    } finally {
+      chmodSync(join(dir, "skills"), 0o755);
+    }
+  });
+});
+
+test("compileAgentFolder refuses agent.json the build contract's schema refuses, naming the field", () => {
+  const cases: Array<[string, RegExp]> = [
+    ["connectors: {linear: {tools: list_issues}}", /agent.json: connectors.linear.tools must be array \(agent-build.schema.json\)/],
+    ["budgets: {tools: 5}", /agent.json: budgets.tools must be >= 100/],
+    ['schedules: {nightly: {cron: "0 3 * * *"}}', /agent.json: schedules.nightly must have required property 'task'/],
+    ["drives: {/kb: {drive: Support_KB}}", /agent.json: drives\["\/kb"\].drive must match pattern/],
+    ["channels: {slack: {thread_mode: forever}}", /agent.json: channels.slack.thread_mode must be equal to one of the allowed values/],
+  ];
+  for (const [line, expected] of cases) {
+    withTemp((dir) => {
+      writeFiles(dir, { "AGENT.md": `---\nname: triage\n${line}\n---\nRoute.\n` });
+      assert.throws(() => compileAgentFolder(dir), (error: { code?: string; message?: string }) => error.code === "build_invalid" && expected.test(error.message ?? ""), line);
+    });
+  }
+  withTemp((dir) => {
+    writeFiles(dir, { "AGENT.md": "---\nname: triage\ndrives: {/kb: {drive: support-kb, as: user}}\n---\nRoute.\n" });
+    assertBuild(compileAgentFolder(dir));
+  });
 });
 
 test("a build refuses a custom tool named load_skill only when the agent has skills", () => {

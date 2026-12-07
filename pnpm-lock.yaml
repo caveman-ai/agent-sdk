@@ -31,6 +31,9 @@ importers:
       '@caveman-ai/sdk':
         specifier: ^2.0.0
         version: 2.0.0
+      ajv:
+        specifier: ^8.20.0
+        version: 8.20.0
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
@@ -38,9 +41,6 @@ importers:
       '@types/node':
         specifier: 25.9.8
         version: 25.9.8
-      ajv:
-        specifier: 8.20.0
-        version: 8.20.0
       typescript:
         specifier: 5.9.3
         version: 5.9.3
