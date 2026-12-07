@@ -83,15 +83,20 @@ const refunds = skill({
 
 test("skill() refuses bad names, descriptions and instructions in plain words", () => {
   const base = { name: "refunds", description: "Use for refunds.", instructions: "Do it." };
-  for (const name of ["Refunds", "-refunds", "re funds", "a".repeat(65), ""]) {
-    assert.throws(() => skill({ ...base, name }), /must be 1 to 64 lowercase letters, digits and -/, name);
+  for (const name of ["Refunds", "-refunds", "refunds-", "re--funds", "re funds", "re_funds", "a".repeat(65), ""]) {
+    assert.throws(() => skill({ ...base, name }), /must be 1 to 64 lowercase letters, digits and "-", starting and ending with a letter or digit, with no "--"/, name);
   }
-  assert.doesNotThrow(() => skill({ ...base, name: "a".repeat(64) }));
-  assert.doesNotThrow(() => skill({ ...base, name: "0-day" }));
-  assert.throws(() => skill({ ...base, description: "" }), /needs a description: what the skill is for and when to use it/);
-  assert.throws(() => skill({ ...base, description: "   " }), /needs a description/);
+  for (const name of ["a".repeat(64), "0-day", "a", "a-b-c"]) assert.doesNotThrow(() => skill({ ...base, name }), name);
+  assert.throws(() => skill({ ...base, description: "" }), /needs a description: text saying what the skill is for and when to use it/);
+  assert.throws(() => skill({ ...base, description: 42 as unknown as string }), /needs a description/);
   assert.throws(() => skill({ ...base, description: "x".repeat(1025) }), /description of 1025 characters; the most is 1024/);
+  // Characters are counted as the runtime counts them (UTF-16 code units): 513 emoji are 1026.
+  assert.throws(() => skill({ ...base, description: "😀".repeat(513) }), /description of 1026 characters/);
   assert.doesNotThrow(() => skill({ ...base, description: "x".repeat(1024) }));
+  assert.throws(
+    () => compileAgentDefinition(defineAgent({ name: "support", instructions: "Help.", skills: [skill({ ...base, instructions: "x".repeat(1024 * 1024) })] })),
+    /The skill "refunds"'s SKILL.md is \d+ bytes; a SKILL.md is at most 1048576 bytes \(1 MiB\)/,
+  );
   assert.throws(() => skill({ ...base, instructions: " \n" }), /The skill "refunds" needs instructions/);
 });
 
@@ -129,6 +134,13 @@ test("a skill folder's SKILL.md must name its folder and describe the skill", ()
       "nodesc/SKILL.md": "---\nname: nodesc\n---\nBody\n",
       "noname/SKILL.md": "---\ndescription: x\n---\nBody\n",
       "nofront/SKILL.md": "# Just a body\n",
+      "bom/SKILL.md": "\ufeff---\nname: bom\ndescription: x\n---\n",
+      "spaced/SKILL.md": "--- \nname: spaced\ndescription: x\n---\n",
+      "crlf/SKILL.md": "---\r\nname: crlf\r\ndescription: Windows line ends.\r\n---\r\nBody\r\n",
+      "blank/SKILL.md": "",
+      "huge/SKILL.md": `---\nname: huge\ndescription: x\n---\n${"x".repeat(1024 * 1024)}`,
+      "alias/SKILL.md": "---\nname: &n alias\ndescription: *n\n---\n",
+      "trailing-/SKILL.md": "---\nname: trailing-\ndescription: x\n---\n",
       "empty/notes.md": "no skill here\n",
       "Bad_Name/SKILL.md": "---\nname: Bad_Name\ndescription: x\n---\n",
       "binary/SKILL.md": "---\nname: binary\ndescription: x\n---\n",
@@ -144,7 +156,14 @@ test("a skill folder's SKILL.md must name its folder and describe the skill", ()
     assert.throws(() => compileAgentDefinition(agent("wrong")), /names the skill "shipping", but its folder is "wrong": a skill's name is its folder's name/);
     assert.throws(() => compileAgentDefinition(agent("nodesc")), /SKILL.md needs a description/);
     assert.throws(() => compileAgentDefinition(agent("noname")), /names no skill: add name: noname to its frontmatter/);
-    assert.throws(() => compileAgentDefinition(agent("nofront")), /has no frontmatter/);
+    for (const path of ["nofront", "bom", "spaced"]) {
+      assert.throws(() => compileAgentDefinition(agent(path)), /must start with a frontmatter block: a first line of exactly ---/, path);
+    }
+    assert.deepEqual(compileAgentDefinition(agent("crlf")).manifest.skills, [{ name: "crlf", path: "skills/crlf/SKILL.md" }]);
+    assert.throws(() => compileAgentDefinition(agent("blank")), /blank\/SKILL.md is empty/);
+    assert.throws(() => compileAgentDefinition(agent("huge")), /huge\/SKILL.md is \d+ bytes; a SKILL.md is at most 1048576 bytes/);
+    assert.throws(() => compileAgentDefinition(agent("alias")), /frontmatter is not valid YAML/);
+    assert.throws(() => compileAgentDefinition(agent("trailing-")), /a skill's folder name is its name, 1 to 64 lowercase letters/);
     assert.throws(() => compileAgentDefinition(agent("empty")), /holds no SKILL.md/);
     assert.throws(() => compileAgentDefinition(agent("missing")), /The skill folder .*missing does not exist/);
     assert.throws(() => compileAgentDefinition(agent("Bad_Name")), /a skill's folder name is its name/);
@@ -294,6 +313,23 @@ test("compileAgentFolder refuses a mismatched skill, a symlink and a code tool",
     assert.throws(() => compileAgentFolder(dir), /tools\/lookup.ts is a code tool, which compileAgentFolder does not build/);
   });
   withTemp((dir) => assert.throws(() => compileAgentFolder(dir), /Missing AGENT.md/));
+});
+
+test("a build refuses a custom tool named load_skill only when the agent has skills", () => {
+  const clash = tool("load_skill", "Mine", { type: "object", properties: {} }, async () => "x");
+  assert.throws(
+    () => compileAgentDefinition(defineAgent({ name: "support", instructions: "Help.", tools: [clash], skills: [refunds] })),
+    /Agent "support" has skills and a custom tool named load_skill, the name of the tool its skills load with; rename that tool/,
+  );
+  assert.doesNotThrow(() => compileAgentDefinition(defineAgent({ name: "support", instructions: "Help.", tools: [clash] })));
+  withTemp((dir) => {
+    const custom = '{"type":"custom","name":"load_skill","description":"Mine","input_schema":{"type":"object"}}';
+    writeFiles(dir, {
+      "AGENT.md": `---\nname: triage\ntools: [${custom}]\n---\nRoute.\n`,
+      "skills/refunds/SKILL.md": "---\nname: refunds\ndescription: x\n---\n",
+    });
+    assert.throws(() => compileAgentFolder(dir), /has skills and a custom tool named load_skill/);
+  });
 });
 
 // ---- publishing to Cloud ----------------------------------------------------------------------------------------
@@ -519,7 +555,8 @@ test("createInProcessBackend reads skills once and refuses a tool named load_ski
     /The skill folder \/nonexistent\/skills\/refunds does not exist/,
   );
   const clash = tool("load_skill", "Mine", { type: "object", properties: {} }, async () => "x");
-  assert.throws(() => inProcessSurface(defineAgent({ name: "support", instructions: "Help.", tools: [clash], skills: [refunds] })), /declares a tool named load_skill/);
+  assert.throws(() => inProcessSurface(defineAgent({ name: "support", instructions: "Help.", tools: [clash], skills: [refunds] })), /has skills and a custom tool named load_skill/);
+  assert.deepEqual(inProcessSurface(defineAgent({ name: "support", instructions: "Help.", tools: [clash] })).tools.map((t) => t.name), ["load_skill"], "without skills the name is free");
   const surface = inProcessSurface(defineAgent({ name: "support", instructions: "Help.", skills: [refunds] }), { disallowed: new Set(["Bash"]) });
   assert.deepEqual(surface.tools.map((t) => t.name), ["load_skill"]);
 });

@@ -15,7 +15,7 @@ import {
   type SessionEvent as HarnessSessionEvent,
 } from "@caveman-ai/harness";
 import type { AgentDefinition } from "./agent.ts";
-import { LOAD_SKILL_TOOL, loadSkillTool, resolveSkills, skillsIndex } from "./skill.ts";
+import { loadSkillTool, refuseLoadSkillClash, resolveSkills, skillsIndex } from "./skill.ts";
 import { CavemanError, ZERO_USAGE, type SessionEvent, type StopReason, type Usage } from "./types.ts";
 
 /** What an in-process run gives the model for an agent. */
@@ -71,9 +71,7 @@ export function inProcessSurface(agent: AgentDefinition | undefined, options: { 
   const name = agent?.name ?? "agent";
   const skills = resolveSkills(agent?.skills, name);
   if (agent === undefined || skills.length === 0) return { instructions: agent?.instructions, tools, gateRules };
-  if ((agent.tools ?? []).some((t) => (typeof t === "string" ? t : t.name) === LOAD_SKILL_TOOL)) {
-    throw new CavemanError("tool_name_reserved", `Agent "${name}" declares a tool named ${LOAD_SKILL_TOOL}, the tool its skills load with; rename that tool.`);
-  }
+  refuseLoadSkillClash((agent.tools ?? []).flatMap((t) => (typeof t === "string" ? [] : [t.name])), name);
   return {
     instructions: `${agent.instructions.trim()}\n\n${skillsIndex(skills)}`,
     tools: [...tools, loadSkillTool(skills)],

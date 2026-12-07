@@ -75,10 +75,12 @@ It also adds one tool, `load_skill`:
 
 | What | Limit |
 |---|---|
-| `name` | 1 to 64 lowercase letters, digits and `-`, starting with a letter or digit; once per agent |
-| `description` | Required, at most 1024 characters |
+| `name` | 1 to 64 lowercase letters, digits and `-`, starting and ending with a letter or digit, no `--`; the folder's name; once per agent |
+| `description` | Required text, at most 1024 characters (UTF-16 code units) |
+| `SKILL.md` | Starts with a `---` line (no byte order mark), then the frontmatter, then a `---` line; not empty; at most 1 MiB |
 | Files | UTF-8 text inside the skill's folder: relative paths, no `..`, no absolute paths, no symlinks; at most 2 MiB each |
 | Skills per agent | 128 |
+| Tools | An agent with skills may not have a custom tool named `load_skill` |
 
 ## Builds
 

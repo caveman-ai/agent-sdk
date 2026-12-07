@@ -14,10 +14,12 @@ import { parse as parseYaml } from "yaml";
 
 import { CavemanError } from "./types.ts";
 
-/** A skill's name: its folder's name in a build. */
-export const SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
-/** The most characters a skill's description may hold. */
+/** A skill's name, and its folder's name: no leading or trailing "-" and no "--". The rule the runtime that loads skills applies. */
+export const SKILL_NAME = /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+/** The most characters (UTF-16 code units, as the runtime counts them) a skill's description may hold. */
 export const SKILL_DESCRIPTION_MAX = 1024;
+/** The most bytes a SKILL.md may hold. */
+export const SKILL_FILE_MAX_BYTES = 1024 * 1024;
 /** The most bytes one file of a build may hold (agent-build.schema.json). */
 export const BUILD_FILE_MAX_BYTES = 2 * 1024 * 1024;
 /** The most files a build holds besides agent.json (agent-build.schema.json). */
@@ -134,15 +136,51 @@ export function readFrontmatter(text: string, shown: string): Record<string, unk
 }
 
 function checkDescription(description: unknown, who: string): string {
-  if (typeof description !== "string" || description.trim() === "") {
-    throw invalid(`${who} needs a description: what the skill is for and when to use it. The model reads it to decide whether to load the skill.`);
+  if (typeof description !== "string" || description.length === 0) {
+    throw invalid(`${who} needs a description: text saying what the skill is for and when to use it. The model reads it to decide whether to load the skill.`);
   }
-  const length = [...description].length;
-  if (length > SKILL_DESCRIPTION_MAX) throw invalid(`${who} has a description of ${length} characters; the most is ${SKILL_DESCRIPTION_MAX}.`);
+  if (description.length > SKILL_DESCRIPTION_MAX) throw invalid(`${who} has a description of ${description.length} characters; the most is ${SKILL_DESCRIPTION_MAX}.`);
   return description;
 }
 
-const nameRule = "1 to 64 lowercase letters, digits and -, starting with a letter or digit";
+const nameRule = '1 to 64 lowercase letters, digits and "-", starting and ending with a letter or digit, with no "--"';
+
+/**
+ * SKILL.md's frontmatter, read the way the runtime that loads skills reads it: the file starts with a `---` line
+ * (no byte order mark, nothing else on the line), and the block ends at the next `---` line; line ends may be CRLF.
+ * YAML keys appear once and aliases are refused.
+ */
+function skillFrontmatter(text: string, shown: string): Record<string, unknown> {
+  const match = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text.replaceAll("\r\n", "\n"));
+  if (match === null) {
+    throw invalid(`${shown} must start with a frontmatter block: a first line of exactly ---, then name: and description:, then a line of exactly ---.`);
+  }
+  let value: unknown;
+  try {
+    value = parseYaml(match[1]!, { uniqueKeys: true, maxAliasCount: 0 });
+  } catch (error) {
+    const why = error instanceof Error ? error.message.split("\n")[0] : String(error);
+    throw invalid(`${shown}: its frontmatter is not valid YAML: ${why}`);
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw invalid(`${shown}: its frontmatter must be keys and values, such as name: and description:.`);
+  }
+  return value as Record<string, unknown>;
+}
+
+/** A SKILL.md's size: not empty, and at most SKILL_FILE_MAX_BYTES. */
+function checkSkillFileSize(text: string, shown: string): void {
+  const bytes = Buffer.byteLength(text);
+  if (bytes === 0) throw invalid(`${shown} is empty; it holds the skill's frontmatter and instructions.`);
+  if (bytes > SKILL_FILE_MAX_BYTES) throw invalid(`${shown} is ${bytes} bytes; a SKILL.md is at most ${SKILL_FILE_MAX_BYTES} bytes (1 MiB).`);
+}
+
+/** Refuses a custom tool named load_skill on an agent that has skills: that name is the tool its skills load with. */
+export function refuseLoadSkillClash(customToolNames: ReadonlyArray<string>, agent: string): void {
+  if (customToolNames.includes(LOAD_SKILL_TOOL)) {
+    throw new CavemanError("tool_name_reserved", `Agent "${agent}" has skills and a custom tool named ${LOAD_SKILL_TOOL}, the name of the tool its skills load with; rename that tool.`);
+  }
+}
 
 function checkSkill(definition: SkillDefinition): Skill {
   if (definition === null || typeof definition !== "object") {
@@ -196,7 +234,9 @@ export function skillFileText(skill: Skill): string {
 
 function inlineSkill(definition: SkillDefinition): ResolvedSkill {
   const checked = checkSkill(definition);
-  const files = [{ path: "SKILL.md", text: skillFileText(checked) }, ...Object.entries(checked.files).map(([path, text]) => ({ path, text }))];
+  const main = skillFileText(checked);
+  checkSkillFileSize(main, `The skill "${checked.name}"'s SKILL.md`);
+  const files = [{ path: "SKILL.md", text: main }, ...Object.entries(checked.files).map(([path, text]) => ({ path, text }))];
   return { name: checked.name, description: checked.description, files: files.sort((a, b) => bytewise(a.path, b.path)) };
 }
 
@@ -218,10 +258,8 @@ export function readSkillFolder(dir: string, shown: string): ResolvedSkill {
   const files = readTextTree(dir, shown);
   const main = files.find((file) => file.path === "SKILL.md");
   if (main === undefined) throw invalid(`${shown} holds no SKILL.md; a skill is a folder that holds SKILL.md.`);
-  const front = readFrontmatter(main.text, `${shown}/SKILL.md`);
-  if (front === undefined) {
-    throw invalid(`${shown}/SKILL.md has no frontmatter. Start it with a --- line, name: ${folder}, description: (when to use the skill), and another --- line.`);
-  }
+  checkSkillFileSize(main.text, `${shown}/SKILL.md`);
+  const front = skillFrontmatter(main.text, `${shown}/SKILL.md`);
   if (front.name === undefined || front.name === null) throw invalid(`${shown}/SKILL.md names no skill: add name: ${folder} to its frontmatter.`);
   if (front.name !== folder) {
     throw invalid(`${shown}/SKILL.md names the skill ${JSON.stringify(front.name)}, but its folder is "${folder}": a skill's name is its folder's name.`);

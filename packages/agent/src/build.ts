@@ -21,6 +21,7 @@ import {
   readFrontmatter,
   readSkillFolder,
   readTextTree,
+  refuseLoadSkillClash,
   resolveSkills,
   SKILLS_MAX,
   textOf,
@@ -213,6 +214,7 @@ function assemble(
   if (!NAME.test(name)) {
     throw invalid(`The agent's name would be ${JSON.stringify(name)}, which is not one: name it in AGENT.md's frontmatter (name: ...), 1 to 100 letters, digits, ".", "_" or "-".`);
   }
+  if (skills.length > 0) refuseLoadSkillClash((fields.tools ?? []).flatMap((tool) => (tool.kind === "caller" ? [tool.name] : [])), name);
   const texts: Array<BuildText> = [
     { path: "AGENT.md", text: agentFile },
     ...skills.flatMap((entry) => entry.files.map((file) => ({ path: `skills/${entry.name}/${file.path}`, text: file.text }))),
