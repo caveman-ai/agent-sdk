@@ -30,8 +30,8 @@ export function buildTriageArtifact() {
     sensors: [
       defineSensor({
         name: "support-ticket-opened",
-        source: "webhook",
-        event: "ticket.opened",
+        kind: "webhook",
+        filter: 'event == "ticket.opened"',
       }),
     ],
   });
