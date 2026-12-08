@@ -10,7 +10,7 @@ async function mount(t, onLayout) {
   const pending = [];
   const previousFetch = globalThis.fetch;
   const previousSource = globalThis.EventSource;
-  globalThis.EventSource = class { static CLOSED = 2; close() {} };
+  globalThis.EventSource = class { static CLOSED = 2; constructor() { queueMicrotask(() => this.onopen?.()); } close() {} };
   globalThis.fetch = async (input, options) => {
     const url = new URL(input, "http://localhost");
     const id = /\/threads\/([^/]+)/.exec(url.pathname)[1];
@@ -109,7 +109,7 @@ for (const [name, effect] of [["layout effect", useLayoutEffect], ["passive effe
     const previousSource = globalThis.EventSource;
     const posts = [];
     const errors = [];
-    globalThis.EventSource = class { static CLOSED = 2; close() {} };
+    globalThis.EventSource = class { static CLOSED = 2; constructor() { queueMicrotask(() => this.onopen?.()); } close() {} };
     globalThis.fetch = async (input, options) => {
       if (options?.method === "POST") posts.push(input);
       return Response.json(options?.method === "POST" ? {} : { thread: {}, events: [] });
@@ -153,7 +153,7 @@ for (const outcome of ["snapshot-success", "snapshot-failure", "navigate-away"])
     const snapshot = Promise.withResolvers();
     const posts = [];
     let snapshotRequests = 0;
-    globalThis.EventSource = class { static CLOSED = 2; close() {} };
+    globalThis.EventSource = class { static CLOSED = 2; constructor() { queueMicrotask(() => this.onopen?.()); } close() {} };
     globalThis.fetch = async (input, options) => {
       if (options?.method === "POST") { posts.push(input); throw new Error("send offline"); }
       if (input.includes("/threads/A/") && snapshotRequests++ === 0) return snapshot.promise;
@@ -206,7 +206,7 @@ for (const recover of [true, false]) {
     globalThis.requestAnimationFrame = callback => { frames.push(callback); return frames.length; };
     globalThis.EventSource = class {
       static CLOSED = 2;
-      constructor(url) { this.url = url; sources.push(this); }
+      constructor(url) { this.url = url; sources.push(this); queueMicrotask(() => this.onopen?.()); }
       close() {}
     };
     globalThis.fetch = async (url, options) => {
@@ -251,7 +251,7 @@ test("closed-stream recovery drops queued errors from the old connection", async
   globalThis.requestAnimationFrame = callback => { frames.push(callback); return frames.length; };
   globalThis.EventSource = class {
     static CLOSED = 2;
-    constructor() { this.readyState = 1; sources.push(this); }
+    constructor() { this.readyState = 1; sources.push(this); queueMicrotask(() => this.onopen?.()); }
     close() { this.readyState = 2; }
   };
   globalThis.fetch = async (url, options) => {
@@ -280,7 +280,7 @@ test("concurrent sends share one recovery snapshot without deduplicating message
   const previous = { fetch: globalThis.fetch, EventSource: globalThis.EventSource };
   const recovery = Promise.withResolvers();
   let snapshots = 0, posts = 0, view, root;
-  globalThis.EventSource = class { static CLOSED = 2; close() {} };
+  globalThis.EventSource = class { static CLOSED = 2; constructor() { queueMicrotask(() => this.onopen?.()); } close() {} };
   globalThis.fetch = async (_url, options) => {
     if (options?.method === "POST") { posts++; return Response.json({}); }
     if (++snapshots === 1) return new Response(null, { status: 503 });
@@ -302,7 +302,7 @@ test("navigation settles a send waiting on a recovery snapshot", async (t) => {
   const previous = { fetch: globalThis.fetch, EventSource: globalThis.EventSource };
   const recovery = Promise.withResolvers();
   let snapshots = 0, posts = 0, view, root, result;
-  globalThis.EventSource = class { static CLOSED = 2; close() {} };
+  globalThis.EventSource = class { static CLOSED = 2; constructor() { queueMicrotask(() => this.onopen?.()); } close() {} };
   globalThis.fetch = async (url, options) => {
     if (options?.method === "POST") { posts++; return Response.json({}); }
     if (url.includes("/threads/B/")) return Response.json({ thread: { id: "B" }, events: [] });
