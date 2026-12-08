@@ -17,7 +17,7 @@ async function fixture(t, pendingStream = false) {
     static CLOSED = 2;
     constructor(url) {
       this.url = url;
-      this.readyState = sources.length && pendingStream ? 0 : 1;
+      this.readyState = pendingStream === "all" || (sources.length && pendingStream) ? 0 : 1;
       sources.push(this);
       queueMicrotask(() => { if (this.readyState === 1) this.onopen?.(); });
     }
@@ -134,4 +134,51 @@ test("a stream that never opens times out without sending and permits retry", as
   await act(async () => { f.sources[2].open(); await retry; });
   assert.equal(f.posts.length, 1);
   assert.equal(f.view().error, null);
+});
+
+for (const readyState of [0, 2]) {
+  test(`loaded history remains available while stream state is ${readyState}`, async t => {
+    const f = await fixture(t);
+    await act(async () => {
+      f.sources[0].readyState = readyState;
+      f.sources[0].onerror();
+      await f.view().loadOlder();
+    });
+    assert.equal(f.view().messages.some(message => message.text === "older loaded"), true);
+    assert.equal(f.view().oldestSeq, 1);
+    assert.equal(f.view().hasMoreBefore, false);
+    assert.equal(f.posts.length, 0);
+    assert.equal(f.sources.length, 1);
+  });
+}
+
+test("snapshot history can load before the first stream opens while sends wait", async t => {
+  const f = await fixture(t, "all");
+  let send;
+  await act(async () => {
+    await f.view().loadOlder();
+    send = f.view().send("next");
+  });
+  assert.equal(f.view().messages.some(message => message.text === "older loaded"), true);
+  assert.equal(f.posts.length, 0);
+  await act(async () => { f.sources[0].open(); await send; });
+  assert.equal(f.posts.length, 1);
+});
+
+test("sending during a transient reconnect waits for its replacement stream", async t => {
+  const f = await fixture(t, true);
+  let send;
+  await act(async () => {
+    f.sources[0].readyState = 0;
+    f.sources[0].onerror();
+    send = f.view().send("next");
+  });
+  assert.equal(f.sources.length, 2);
+  assert.equal(f.sources[0].readyState, 2);
+  assert.equal(f.sources[1].url, "/api/threads/A/events?after=50");
+  assert.equal(f.posts.length, 0);
+  await act(async () => { f.sources[0].open(); });
+  assert.equal(f.posts.length, 0);
+  await act(async () => { f.sources[1].open(); await send; });
+  assert.equal(f.posts.length, 1);
 });
