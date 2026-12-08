@@ -1390,3 +1390,14 @@ test("a version dot is not a provider prefix", async () => {
   assert.equal(modelFamily("us.anthropic.claude-sonnet"), "anthropic");
   assert.equal(modelFamily("openai/o3"), "openai");
 });
+
+test("candidate envelopes unwrap text without double-escaping quotes or leaking metadata keys", async () => {
+  const candidate = {
+    text: '{"verdict":"ready","tests_passed":true}',
+    tool_calls: [{ name: "lookup_invoice", arguments: { id: "4411" } }],
+    cost_usd: 0.0012,
+  };
+  assert.equal((await grade({ type: "contains", fragments: ['"verdict":"ready"', '"tests_passed":true'] }, candidate)).passed, true);
+  assert.equal((await grade({ type: "contains", fragments: ["tool_calls"] }, candidate)).passed, false);
+  assert.equal((await grade({ type: "not_contains", fragments: ["tool_calls", "cost_usd"] }, candidate)).passed, true);
+});

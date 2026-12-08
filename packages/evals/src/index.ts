@@ -148,8 +148,32 @@ function measuredNumber(value: unknown, ...keys: string[]): number {
   return NaN;
 }
 
+const CANDIDATE_ENVELOPE_KEYS = new Set([
+  "text",
+  "tool_calls",
+  "toolCalls",
+  "cost_usd",
+  "costUsd",
+  "latency_ms",
+  "latencyMs",
+  "usage",
+  "events",
+  "output",
+  "metadata",
+]);
+
+function isCandidateEnvelope(value: unknown): value is { text: string } {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.text !== "string") return false;
+  const keys = Object.keys(obj);
+  return keys.length > 0 && keys.every((k) => CANDIDATE_ENVELOPE_KEYS.has(k));
+}
+
 function asText(value: unknown): string {
-  return typeof value === "string" ? value : JSON.stringify(value);
+  if (typeof value === "string") return value;
+  if (isCandidateEnvelope(value)) return value.text;
+  return JSON.stringify(value);
 }
 
 // stableStringify serialises with object keys sorted recursively, mirroring
