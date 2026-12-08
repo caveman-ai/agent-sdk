@@ -282,6 +282,9 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
               }
               buffered.length = 0;
 
+              // Flush headers for idle streams without adding an event or advancing the cursor.
+              controller.enqueue(encoder.encode(": connected\n\n"));
+
               keepalive = setInterval(() => {
                 try {
                   controller.enqueue(encoder.encode(": keepalive\n\n"));

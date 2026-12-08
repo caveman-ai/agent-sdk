@@ -115,3 +115,25 @@ test("SSE replay still deduplicates durable events without losing buffered live 
   }
   assert.equal(active, 0);
 });
+
+test("Node SSE opens an idle stream before the client connection deadline", { timeout: 7000 }, async (t) => {
+  const runtime = {
+    getThread: async () => ({ id: "idle" }),
+    subscribe: () => () => {},
+    getEventsAfter: async () => [],
+  } as unknown as ThreadRuntime;
+  // Exercise the default keepalive through the actual Node HTTP adapter.
+  const server = createServer(createAgentServer({ runtime }).nodeHandler);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address() as { port: number };
+  const request = get(`http://127.0.0.1:${address.port}/threads/idle/events?after=0`);
+  t.after(() => request.destroy());
+  request.setTimeout(3000, () => request.destroy(new Error("idle_stream_connection_deadline")));
+  const [response] = await once(request, "response");
+  assert.match(response.headers["content-type"], /^text\/event-stream/);
+  const [chunk] = await once(response, "data");
+  assert.equal(chunk.toString(), ": connected\n\n");
+  request.destroy();
+});
