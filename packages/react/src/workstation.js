@@ -75,7 +75,7 @@ export function useThread({ api, threadId, tail = 80 }) {
   // Commit the view identity before consumers run layout or passive effects.
   // No state updates or DOM access belong in this phase.
   useInsertionEffect(() => {
-    const scope = { api, threadId, loadingOlder: false, hydrated: false };
+    const scope = { api, threadId, loadingOlder: false, hydrated: false, snapshotLoaded: false };
     scope.ready = new Promise(resolve => { scope.finishHydration = resolve; });
     scope.closed = new Promise(resolve => { scope.finishClose = resolve; });
     scopeRef.current = scope;
@@ -89,6 +89,7 @@ export function useThread({ api, threadId, tail = 80 }) {
   useEffect(() => {
     let cancelled = false;
     const scope = scopeRef.current;
+    scope.snapshotLoaded = false;
     setLoadingOlder(false);
     setConnectionError(null);
     batch.cancel();
@@ -110,6 +111,7 @@ export function useThread({ api, threadId, tail = 80 }) {
           newestSeq = typeof snapshot.newestSeq === "number" ? snapshot.newestSeq : 0;
           setState(hydrateThreadSnapshot(snapshot));
           snapshotLoaded = true;
+          scope.snapshotLoaded = true;
         }
         if (typeof EventSource === "undefined") throw new Error("EventSource unavailable");
         const streamUrl = threadPath(api, threadId, `/events?after=${encodeURIComponent(String(newestSeq))}`);
@@ -198,7 +200,7 @@ export function useThread({ api, threadId, tail = 80 }) {
 
   const loadOlder = useCallback(async (limit = tail) => {
     const scope = activeScope();
-    if (!scope?.hydrated || !state.hasMoreBefore || state.oldestSeq === null || scope.loadingOlder) return;
+    if (!scope?.snapshotLoaded || !state.hasMoreBefore || state.oldestSeq === null || scope.loadingOlder) return;
     scope.loadingOlder = true;
     setLoadingOlder(true);
     try {
