@@ -29,7 +29,7 @@ async function mount(t, onLayout) {
     return null;
   }
   let root;
-  await act(() => { root = create(createElement(App, { api: "/api", threadId: "A" })); });
+  await act(async () => { root = create(createElement(App, { api: "/api", threadId: "A" })); });
   t.after(async () => {
     await act(() => root.unmount());
     globalThis.fetch = previousFetch;
@@ -133,7 +133,7 @@ for (const [name, effect] of [["layout effect", useLayoutEffect], ["passive effe
       globalThis.fetch = previousFetch;
       globalThis.EventSource = previousSource;
     });
-    await act(() => { root = create(render({ api: "/api", threadId: "A" })); });
+    await act(async () => { root = create(render({ api: "/api", threadId: "A" })); });
     assert.deepEqual(errors, []);
     assert.deepEqual(posts, ["/api/threads/A/messages"]);
     assert.equal(view.messages.filter(message => message.optimistic).length, 1);
@@ -152,10 +152,11 @@ for (const outcome of ["snapshot-success", "snapshot-failure", "navigate-away"])
     const previousSource = globalThis.EventSource;
     const snapshot = Promise.withResolvers();
     const posts = [];
+    let snapshotRequests = 0;
     globalThis.EventSource = class { static CLOSED = 2; close() {} };
     globalThis.fetch = async (input, options) => {
       if (options?.method === "POST") { posts.push(input); throw new Error("send offline"); }
-      if (input.includes("/threads/A/")) return snapshot.promise;
+      if (input.includes("/threads/A/") && snapshotRequests++ === 0) return snapshot.promise;
       return Response.json({ thread: { id: "B" }, events: [] });
     };
     let view, root, request;
@@ -165,7 +166,7 @@ for (const outcome of ["snapshot-success", "snapshot-failure", "navigate-away"])
       globalThis.fetch = previousFetch;
       globalThis.EventSource = previousSource;
     });
-    await act(() => { root = create(createElement(App, { api: "/api", threadId: "A" })); });
+    await act(async () => { root = create(createElement(App, { api: "/api", threadId: "A" })); });
     await act(async () => { request = view.send("hello").catch(error => error); });
     assert.equal(posts.length, 0);
     if (outcome === "navigate-away") {
@@ -195,4 +196,129 @@ test("view-change layout pagination cannot use the previous snapshot cursor", as
   assert.equal(app.pending.length, 0);
   await app.switch({ api: "/other", threadId: "B" });
   assert.equal(app.pending.length, 0);
+});
+
+for (const recover of [true, false]) {
+  test(`snapshot failure ${recover ? "recovers before sending and receives events" : "rejects sending before mutation when retry fails"}`, async (t) => {
+    const previous = { fetch: globalThis.fetch, EventSource: globalThis.EventSource, requestAnimationFrame: globalThis.requestAnimationFrame };
+    const sources = [], posts = [], frames = [];
+    let snapshots = 0, view, root;
+    globalThis.requestAnimationFrame = callback => { frames.push(callback); return frames.length; };
+    globalThis.EventSource = class {
+      static CLOSED = 2;
+      constructor(url) { this.url = url; sources.push(this); }
+      close() {}
+    };
+    globalThis.fetch = async (url, options) => {
+      if (options?.method === "POST") { posts.push(url); return Response.json({ inputId: "input-1" }); }
+      snapshots++;
+      if (snapshots === 1 || !recover) return new Response(null, { status: 503 });
+      return Response.json({ thread: { id: "A" }, events: [], newestSeq: 50 });
+    };
+    function App() { view = useThread({ api: "/api", threadId: "A" }); return null; }
+    t.after(async () => { if (root) await act(() => root.unmount()); Object.assign(globalThis, previous); });
+    await act(async () => { root = create(createElement(App)); });
+    assert.equal(view.error.code, "snapshot_failed");
+    let result;
+    await act(async () => { result = await view.send("hello").catch(error => error); });
+    if (!recover) {
+      assert.equal(posts.length, 0);
+      assert.equal(result.message, "cave_react_thread_not_ready");
+      assert.equal(posts.length, 0);
+      assert.equal(view.phase, "error");
+      assert.equal(view.messages.some(message => message.optimistic), false);
+      return;
+    }
+    assert.deepEqual(posts, ["/api/threads/A/messages"]);
+    assert.equal(sources.length, 1);
+    assert.equal(snapshots, 2);
+    assert.equal(sources[0].url, "/api/threads/A/events?after=50");
+    await act(() => {
+      for (const event of [{ seq: 51, type: "user.message", data: { text: "hello", input_id: "input-1" } }, { seq: 52, type: "turn.started", data: {} }, { seq: 53, type: "turn.terminal", data: {} }]) sources[0].onmessage({ data: JSON.stringify(event) });
+      for (const frame of frames.splice(0)) frame();
+    });
+    assert.equal(view.error, null);
+    assert.equal(view.phase, "idle");
+    assert.equal(view.messages.length, 1);
+    assert.equal(view.messages[0].optimistic, false);
+  });
+}
+
+test("closed-stream recovery drops queued errors from the old connection", async (t) => {
+  const previous = { fetch: globalThis.fetch, EventSource: globalThis.EventSource, requestAnimationFrame: globalThis.requestAnimationFrame };
+  const sources = [], frames = [], posts = [];
+  let view, root;
+  globalThis.requestAnimationFrame = callback => { frames.push(callback); return frames.length; };
+  globalThis.EventSource = class {
+    static CLOSED = 2;
+    constructor() { this.readyState = 1; sources.push(this); }
+    close() { this.readyState = 2; }
+  };
+  globalThis.fetch = async (url, options) => {
+    if (options?.method === "POST") { posts.push(url); return Response.json({}); }
+    return Response.json({ thread: { id: "A" }, events: [], newestSeq: 50 });
+  };
+  function App() { view = useThread({ api: "/api", threadId: "A" }); return null; }
+  t.after(async () => { if (root) await act(() => root.unmount()); Object.assign(globalThis, previous); });
+  await act(async () => { root = create(createElement(App)); });
+  sources[0].readyState = 2;
+  await act(async () => {
+    sources[0].onerror();
+    await view.send("hello");
+    sources[0].onerror();
+    sources[0].onmessage({ data: JSON.stringify({ seq: 99, type: "user.message", data: { text: "retired stream" } }) });
+    for (const frame of frames.splice(0)) frame();
+  });
+  assert.equal(sources.length, 2);
+  assert.equal(posts.length, 1);
+  assert.equal(view.error, null);
+  assert.equal(view.phase, "sending");
+  assert.equal(view.messages.some(message => message.text === "retired stream"), false);
+});
+
+test("concurrent sends share one recovery snapshot without deduplicating messages", async (t) => {
+  const previous = { fetch: globalThis.fetch, EventSource: globalThis.EventSource };
+  const recovery = Promise.withResolvers();
+  let snapshots = 0, posts = 0, view, root;
+  globalThis.EventSource = class { static CLOSED = 2; close() {} };
+  globalThis.fetch = async (_url, options) => {
+    if (options?.method === "POST") { posts++; return Response.json({}); }
+    if (++snapshots === 1) return new Response(null, { status: 503 });
+    return recovery.promise;
+  };
+  function App() { view = useThread({ api: "/api", threadId: "A" }); return null; }
+  t.after(async () => { if (root) await act(() => root.unmount()); Object.assign(globalThis, previous); });
+  await act(async () => { root = create(createElement(App)); });
+  let first, second;
+  await act(async () => { first = view.send("same"); second = view.send("same"); });
+  assert.equal(snapshots, 2);
+  assert.equal(posts, 0);
+  await act(async () => { recovery.resolve(Response.json({ thread: { id: "A" }, events: [] })); await Promise.all([first, second]); });
+  assert.equal(posts, 2);
+  assert.equal(view.messages.length, 2);
+});
+
+test("navigation settles a send waiting on a recovery snapshot", async (t) => {
+  const previous = { fetch: globalThis.fetch, EventSource: globalThis.EventSource };
+  const recovery = Promise.withResolvers();
+  let snapshots = 0, posts = 0, view, root, result;
+  globalThis.EventSource = class { static CLOSED = 2; close() {} };
+  globalThis.fetch = async (url, options) => {
+    if (options?.method === "POST") { posts++; return Response.json({}); }
+    if (url.includes("/threads/B/")) return Response.json({ thread: { id: "B" }, events: [] });
+    if (++snapshots === 1) return new Response(null, { status: 503 });
+    return recovery.promise;
+  };
+  function App(props) { view = useThread(props); return null; }
+  t.after(async () => { if (root) await act(() => root.unmount()); Object.assign(globalThis, previous); });
+  await act(async () => { root = create(createElement(App, { api: "/api", threadId: "A" })); });
+  await act(async () => { void view.send("hello").catch(error => { result = error; }); });
+  assert.equal(snapshots, 2);
+  await act(async () => root.update(createElement(App, { api: "/api", threadId: "B" })));
+  assert.equal(result?.message, "cave_react_thread_view_changed");
+  assert.equal(posts, 0);
+  await act(async () => { recovery.resolve(Response.json({ thread: { id: "A" }, events: [] })); });
+  assert.equal(view.thread.id, "B");
+  assert.equal(view.error, null);
+  assert.equal(posts, 0);
 });
