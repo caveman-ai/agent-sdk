@@ -37,6 +37,12 @@
           "blurb": "Author agents in Markdown or TypeScript and compile deterministic agent.json builds."
         },
         {
+          "slug": "agent/skills",
+          "title": "Skills",
+          "file": "skills.mdx",
+          "blurb": "Instructions an agent loads only when a task needs them, inline or from a SKILL.md folder."
+        },
+        {
           "slug": "agent/sessions",
           "title": "Sessions & Approvals",
           "file": "sessions.mdx",

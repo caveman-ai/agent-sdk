@@ -8,7 +8,7 @@ import { Agents } from "@caveman-ai/sdk/agents";
 
 import { agentFileText, handlersOf, type AgentDefinition } from "./agent.ts";
 import { runCloudAutomation, runLocalAutomation, type AutomationRunOptions, type AutomationRunResult } from "./automations.ts";
-import { startCloud } from "./cloud.ts";
+import { publishedAgentOf, startCloud } from "./cloud.ts";
 import { startLocal, type ModelEndpoint } from "./local.ts";
 import { Session, type AskHandlers, type SessionResult } from "./session.ts";
 import type { Tool } from "./tool.ts";
@@ -216,7 +216,7 @@ export class Caveman {
           ? undefined
           : inline === undefined
             ? { ref: options.agent as string }
-            : { name: inline.name ?? "agent", file: agentFileText(inline) },
+            : publishedAgentOf(inline),
         ...(options.repo === undefined ? {} : { repo: options.repo }),
         task: options.task,
         ...(options.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
@@ -235,6 +235,14 @@ export class Caveman {
     }
     if (options.agent === undefined) {
       throw new CavemanError("agent_required", "A local session needs agent.");
+    }
+    if ((inline?.skills?.length ?? 0) > 0) {
+      // caveman-runtime reads one agent file and has no load_skill tool: running the agent without its skills would
+      // be a different agent, so it does not run.
+      throw new CavemanError(
+        "skills_unsupported",
+        "A local session runs the agent with caveman-runtime, which does not load skills. Run an agent with skills with runInProcess() or createInProcessBackend(), or on Caveman Cloud (new Caveman({ apiKey })).",
+      );
     }
     const transport = startLocal(
       {

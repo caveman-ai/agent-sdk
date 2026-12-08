@@ -11,10 +11,73 @@ import {
   type GateRule,
   type HarnessModel,
   type HarnessStreamFn,
+  type HarnessTool,
   type SessionEvent as HarnessSessionEvent,
 } from "@caveman-ai/harness";
 import type { AgentDefinition } from "./agent.ts";
+import { loadSkillTool, refuseLoadSkillClash, resolveSkills, skillsIndex } from "./skill.ts";
 import { CavemanError, ZERO_USAGE, type SessionEvent, type StopReason, type Usage } from "./types.ts";
+
+/** What an in-process run gives the model for an agent. */
+export interface InProcessSurface {
+  /** The session's instructions: the agent's, then its skills index when it has skills. */
+  readonly instructions: string | undefined;
+  /** The agent's own tools (run in this process), then load_skill when it has skills. */
+  readonly tools: Array<HarnessTool>;
+  /** The Gate rules its tools declare. */
+  readonly gateRules: Array<GateRule>;
+}
+
+/**
+ * What an in-process run gives the model for `agent`: its instructions, the tools it calls and the Gate rules those
+ * tools declare. Both in-process hosts (runInProcess and createInProcessBackend) take them from here and nowhere
+ * else. Skills add the skills index after the instructions and the load_skill tool after the agent's tools, from the
+ * same files a build of the agent holds; an agent with no skills gets its instructions and tools exactly as declared.
+ */
+export function inProcessSurface(agent: AgentDefinition | undefined, options: { readonly disallowed?: ReadonlySet<string> } = {}): InProcessSurface {
+  const customTools = (agent?.tools ?? [])
+    .filter((t): t is Exclude<typeof t, string> => typeof t !== "string")
+    .filter((t) => options.disallowed?.has(t.name) !== true);
+
+  const tools: Array<HarnessTool> = customTools.map((t) => ({
+    name: t.name,
+    label: t.name,
+    description: t.description,
+    parameters: t.inputSchema as any,
+    execute: async (_id: string, params: any) => {
+      const res = await t.call(params);
+      return { content: [{ type: "text" as const, text: res.content }], details: { isError: res.isError } };
+    },
+  }));
+
+  const gateRules: Array<GateRule> = customTools
+    .filter((t) => t.gate !== undefined)
+    .map((t) => ({
+      tool: t.name,
+      ...(t.gate!.action === undefined ? {} : { action: t.gate!.action }),
+      ...(t.gate!.risk === undefined ? {} : { risk: t.gate!.risk }),
+      ...(t.gate!.summary === undefined
+        ? {}
+        : {
+            summary: typeof t.gate!.summary === "function"
+              ? (call) => (t.gate!.summary as (input: unknown) => string)(call.args)
+              : t.gate!.summary,
+          }),
+      ...(t.gate!.when === undefined
+        ? {}
+        : { when: (call) => t.gate!.when!(call.args) }),
+    }));
+
+  const name = agent?.name ?? "agent";
+  const skills = resolveSkills(agent?.skills, name);
+  if (agent === undefined || skills.length === 0) return { instructions: agent?.instructions, tools, gateRules };
+  refuseLoadSkillClash((agent.tools ?? []).flatMap((t) => (typeof t === "string" ? [] : [t.name])), name);
+  return {
+    instructions: `${agent.instructions.trim()}\n\n${skillsIndex(skills)}`,
+    tools: [...tools, loadSkillTool(skills)],
+    gateRules,
+  };
+}
 
 export interface InProcessRunOptions {
   readonly agent: AgentDefinition;
@@ -79,6 +142,8 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
             ? appLoadoutFor(model)
             : presets.general;
 
+  // Before the env: an agent whose skills cannot be read does not start.
+  const surface = inProcessSurface(options.agent);
   const env = new LocalEnv({ cwd });
   const events: Array<SessionEvent> = [];
   let seq = 0;
@@ -88,42 +153,10 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
     options.onEvent?.(ev);
   };
 
-  const customTools = (options.agent.tools ?? [])
-    .filter((t): t is Exclude<typeof t, string> => typeof t !== "string");
-
-  const tools = customTools.map((t) => ({
-    name: t.name,
-    label: t.name,
-    description: t.description,
-    parameters: t.inputSchema as any,
-    execute: async (_id: string, params: any) => {
-      const res = await t.call(params);
-      return { content: [{ type: "text" as const, text: res.content }], details: { isError: res.isError } };
-    },
-  }));
-
-  const toolGateRules: GateRule[] = customTools
-    .filter((t) => t.gate !== undefined)
-    .map((t) => ({
-      tool: t.name,
-      ...(t.gate!.action === undefined ? {} : { action: t.gate!.action }),
-      ...(t.gate!.risk === undefined ? {} : { risk: t.gate!.risk }),
-      ...(t.gate!.summary === undefined
-        ? {}
-        : {
-            summary: typeof t.gate!.summary === "function"
-              ? (call) => (t.gate!.summary as (input: unknown) => string)(call.args)
-              : t.gate!.summary,
-          }),
-      ...(t.gate!.when === undefined
-        ? {}
-        : { when: (call) => t.gate!.when!(call.args) }),
-    }));
-
   const baseGate = options.agent.gate;
   const overrideGate = options.gate;
   const mergedRules: GateRule[] = [
-    ...toolGateRules,
+    ...surface.gateRules,
     ...(baseGate?.rules ?? []),
     ...(overrideGate?.rules ?? []),
   ];
@@ -145,8 +178,8 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
     loadout,
     model,
     stream,
-    instructions: options.agent.instructions,
-    tools,
+    instructions: surface.instructions,
+    tools: surface.tools,
     ...(gate === undefined ? {} : { gate }),
   });
 

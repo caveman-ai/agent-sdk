@@ -84,5 +84,5 @@ Compile your agent definition to check its deterministic manifest and SHA-256 di
 import { compileAgentDefinition } from "@caveman-ai/agent";
 
 const build = compileAgentDefinition(billing);
-console.log(build.digest, build.manifest.computer, build.manifest.files);
+console.log(build.digest, build.manifest.sandbox.tier, build.manifest.files);
 ```

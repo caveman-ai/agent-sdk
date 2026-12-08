@@ -3,6 +3,7 @@
 // be saved to a repository or published to Cloud unchanged.
 
 import type { GateConfig } from "@caveman-ai/harness";
+import type { Skill } from "./skill.ts";
 import type { Tool } from "./tool.ts";
 import { CavemanError, type SensorSpec } from "./types.ts";
 
@@ -26,6 +27,13 @@ export interface AgentDefinition {
   /** Tools it may call: tools made with `tool()` run in this process; names allow built-in tools. */
   readonly tools?: ReadonlyArray<Tool<never> | Tool<unknown> | string>;
   readonly disallowedTools?: ReadonlyArray<string>;
+  /**
+   * Skills it may load when a task needs them: `skill()` results, or paths of skill folders (a folder holding
+   * SKILL.md; a relative path resolves against the current working directory). The model sees each skill's name and
+   * description and loads the rest with the `load_skill` tool. Skills are not part of the agent file: a build carries
+   * them as `skills/<name>/` folders.
+   */
+  readonly skills?: ReadonlyArray<Skill | string>;
   /** Agent-level Caveman Gate configuration merged with any per-tool `gate` policies. */
   readonly gate?: GateConfig;
   /** Declarative Caveman Sensors that can wake or park this agent at zero compute. */

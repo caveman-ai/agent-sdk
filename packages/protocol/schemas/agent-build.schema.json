@@ -283,6 +283,14 @@
         "write": { "type": "boolean", "description": "The agent may write here. Absent or false: read-only." },
         "review": { "type": "boolean", "description": "A person approves what a session writes here before others see it." },
         "trusted": { "type": "boolean", "description": "Serve only content no untrusted session wrote: for each file, its newest version written by a person, or by an agent that had read nothing from outside." },
+        "as": {
+          "enum": ["deployer", "user", "end_user", "intersection"],
+          "description": "Whose drive rights govern access: deployer (default), user (turn initiator), end_user (subject-scoped folder), or intersection (both deployer and turn initiator must hold the right)."
+        },
+        "allow_protected": {
+          "type": "boolean",
+          "description": "Permit protected paths (.git, AGENT.md, app.json) through a review-gated mount so agents can safely edit repos, apps, and extensions via human-approved changesets."
+        },
         "description": { "type": "string", "maxLength": 200, "description": "One line the agent is shown about this mount, in place of the one Cloud writes." }
       }
     },

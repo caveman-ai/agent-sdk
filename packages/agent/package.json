@@ -36,7 +36,9 @@
   "dependencies": {
     "@caveman-ai/harness": "workspace:^",
     "@caveman-ai/protocol": "workspace:^",
-    "@caveman-ai/sdk": "^2.0.0"
+    "@caveman-ai/sdk": "^2.0.0",
+    "ajv": "^8.20.0",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "25.9.8",

@@ -30,8 +30,9 @@ test("defineAgent + compileAgentDefinition produces byte-stable SHA-256 build", 
   const b1 = compileAgentDefinition(def);
   const b2 = compileAgentDefinition(def);
   assert.equal(b1.digest, b2.digest);
+  assert.equal(b1.manifest.schema, "caveman.agent.build.v1");
   assert.equal(b1.manifest.name, "billing");
-  assert.equal(b1.manifest.computer, "none");
+  assert.deepEqual(b1.manifest.sandbox, { tier: "none" });
   assert.equal(b1.manifest.files.length, 1);
   assert.match(agentFileText(def), /name: "billing"/);
 });
@@ -42,12 +43,14 @@ test("compileAgentFolder compiles AGENT.md + skills + evals deterministically", 
     mkdirSync(join(dir, "skills/refunds"), { recursive: true });
     mkdirSync(join(dir, "evals"), { recursive: true });
     writeFileSync(join(dir, "AGENT.md"), "---\nname: triage\nmodel: fast\ncomputer: none\n---\n\nRoute support requests.\n");
-    writeFileSync(join(dir, "skills/refunds/SKILL.md"), "---\nname: refunds\n---\nRefund within 30 days.\n");
+    writeFileSync(join(dir, "skills/refunds/SKILL.md"), "---\nname: refunds\ndescription: Use when a customer asks for money back.\n---\nRefund within 30 days.\n");
     writeFileSync(join(dir, "evals/basic.eval.json"), JSON.stringify({ name: "basic", dataset: { cases: [] } }));
     const res = compileAgentFolder(dir);
     assert.equal(res.manifest.name, "triage");
-    assert.equal(res.manifest.computer, "none");
+    assert.deepEqual(res.manifest.sandbox, { tier: "none" });
     assert.deepEqual(res.manifest.files.map((f) => f.path), ["AGENT.md", "evals/basic.eval.json", "skills/refunds/SKILL.md"]);
+    assert.deepEqual(res.manifest.skills, [{ name: "refunds", path: "skills/refunds/SKILL.md" }]);
+    assert.deepEqual(res.manifest.evals, [{ name: "basic", path: "evals/basic.eval.json" }]);
     assert.equal(res.digest.length, 64);
   } finally {
     rmSync(dir, { recursive: true, force: true });

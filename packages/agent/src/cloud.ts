@@ -7,14 +7,19 @@ import { randomUUID } from "node:crypto";
 
 import { Agents, CloudError, type CodeAgent } from "@caveman-ai/sdk/agents";
 
+import { agentFileText, type AgentDefinition } from "./agent.ts";
+import { compileAgentDefinition } from "./build.ts";
 import type { Transport } from "./session.ts";
 import { CavemanError, type SessionEvent, type UserEvent } from "./types.ts";
 
 export interface CloudStart {
   /** A live deployment's name or id. When set, starts a session through the deployment instead of publishing/referencing an agent directly. */
   readonly deployment?: string;
-  /** A published agent's id or name, or an agent file's text to publish first (a new version only when it changed). */
-  readonly agent?: { readonly ref: string } | { readonly name: string; readonly file: string } | undefined;
+  /**
+   * A published agent's id or name, or an agent to publish first (a new version only when it changed): an agent
+   * file's text, or a build's files by path (agent.json, AGENT.md and the rest).
+   */
+  readonly agent?: { readonly ref: string } | PublishedAgent | undefined;
   readonly repo?: string;
   readonly baseBranch?: string;
   readonly task: string;
@@ -44,13 +49,29 @@ async function agentRef(client: Agents, ref: string): Promise<{ id: string; vers
   return { id: found.id, version: found.version };
 }
 
-/** Publishes `file` as the agent `name`: creates it, or adds a version when the text changed (Cloud keeps one per sha256). */
-async function publish(client: Agents, name: string, file: string): Promise<{ id: string; version: number }> {
+/** What publishing an agent sends Cloud: its agent file, or a build of it. */
+export type PublishedAgent =
+  | { readonly name: string; readonly file: string }
+  | { readonly name: string; readonly build: Readonly<Record<string, string>> };
+
+/**
+ * How an agent defined in code is published: as its agent file, the way it always was, or, when it has skills, as a
+ * build (agent.json, AGENT.md and `skills/<name>/`), since one agent file cannot carry them.
+ */
+export function publishedAgentOf(definition: AgentDefinition): PublishedAgent {
+  const name = definition.name ?? "agent";
+  if ((definition.skills?.length ?? 0) === 0) return { name, file: agentFileText(definition) };
+  return { name, build: compileAgentDefinition(definition).files };
+}
+
+/** Publishes `agent`: creates it, or adds a version when it changed (Cloud keeps one per sha256). */
+async function publish(client: Agents, agent: PublishedAgent): Promise<{ id: string; version: number }> {
   const { agents } = await client.listAgents();
-  const existing = agents.find((agent) => agent.name === name);
+  const existing = agents.find((entry) => entry.name === agent.name);
+  const content = "file" in agent ? { file: agent.file } : { build: { files: { ...agent.build } } };
   const saved: CodeAgent = existing === undefined
-    ? await client.createAgent({ name, file })
-    : await client.updateAgent(existing.id, { file, version: existing.version });
+    ? await client.createAgent({ name: agent.name, ...content })
+    : await client.updateAgent(existing.id, { ...content, version: existing.version });
   return { id: saved.id, version: saved.version };
 }
 
@@ -66,7 +87,7 @@ export async function startCloud(client: Agents, start: CloudStart): Promise<Tra
         ...(start.subject === undefined ? {} : { subject: { ...start.subject } }),
       })
     : await (async () => {
-        const agent = start.agent === undefined ? undefined : "ref" in start.agent ? await agentRef(client, start.agent.ref) : await publish(client, start.agent.name, start.agent.file);
+        const agent = start.agent === undefined ? undefined : "ref" in start.agent ? await agentRef(client, start.agent.ref) : await publish(client, start.agent);
         return client.startSession({
           request_id: randomUUID(),
           task: start.task,
