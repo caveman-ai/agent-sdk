@@ -3,7 +3,7 @@
  * (src/cli.ts) is the benchmark's entry; this is the product's. One bundle, its Pi packages inside: a host on another
  * pi-ai passes its own `streamSimple`, which only has to speak pi-ai's event stream.
  */
-export { HarnessSession, isCompactionSummary, portableMessages } from "./session.ts";
+export { compactionThreshold, HarnessSession, isCompactionSummary, portableMessages } from "./session.ts";
 export type { CallInfo, HarnessSessionOptions, NestedCall, SessionEvent, SessionHooks, TurnOptions, TurnOutcome, TurnUsage } from "./session.ts";
 export { createPlanningTools } from "./tools/planning.ts";
 export type {

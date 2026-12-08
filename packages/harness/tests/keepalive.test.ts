@@ -107,8 +107,26 @@ test("keepalive_s needs cache_retention short; keepalive_max needs keepalive_s; 
   assert.deepEqual(normalizeWire({ anthropic: { keepalive_s: 270 } } as never, fail).anthropic, { keepalive_s: 270 });
   assert.deepEqual(normalizeWire({ anthropic: { keepalive_s: 270, keepalive_max: 12 } } as never, fail).anthropic, { keepalive_s: 270 });
   assert.deepEqual(normalizeWire({ anthropic: { keepalive_s: 270, keepalive_max: 4 } } as never, fail).anthropic, { keepalive_s: 270, keepalive_max: 4 });
+  assert.deepEqual(normalizeWire({ anthropic: { keepalive_s: 270, idle_keepalive_max: 4 } } as never, fail).anthropic, { keepalive_s: 270 });
+  assert.deepEqual(normalizeWire({ anthropic: { keepalive_s: 270, idle_keepalive_max: 2 } } as never, fail).anthropic, { keepalive_s: 270, idle_keepalive_max: 2 });
   assert.throws(() => normalizeWire({ cache_retention: "long", anthropic: { keepalive_s: 270 } } as never, fail), /needs wire.cache_retention short/u);
   assert.throws(() => normalizeWire({ anthropic: { keepalive_max: 4 } } as never, fail), /keepalive_max needs keepalive_s/u);
+  assert.throws(() => normalizeWire({ anthropic: { idle_keepalive_max: 2 } } as never, fail), /keepalive_max needs keepalive_s/u);
+});
+
+test("setIdle enforces the lower idleMaxPerGap cap between turns without reducing active-turn maxPerGap", async () => {
+  const sent: unknown[] = [];
+  const base: typeof fetch = async (_input, init) => {
+    sent.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ usage: { input_tokens: 1, cache_read_input_tokens: 500, cache_creation_input_tokens: 0, output_tokens: 0 } }), { status: 200 });
+  };
+  const keepalive = new CacheKeepAlive({ intervalMs: 25, maxPerGap: 6, idleMaxPerGap: 2, base, onPing: () => {} });
+  await post(keepalive);
+  keepalive.setIdle(true);
+  await sleep(130);
+  keepalive.close();
+  // 1 real request + at most 2 idle pings (not 6)
+  assert.equal(sent.length, 3);
 });
 
 test("through pi-ai's Anthropic client: the ping replays the exact body pi-ai sent, with max_tokens 0 and stream false", async () => {

@@ -135,6 +135,12 @@ export interface HarnessSessionOptions {
   fetch?: typeof fetch;
   /** Share of the context window past which the conversation is compacted (default 0.8; 0 turns it off). */
   compactAt?: number;
+  /**
+   * Hard token ceiling for auto-compaction. Defaults to the model's lowest long-context pricing tier cliff
+   * (e.g. 200k / 272k) when declared, or 250,000 on very large (>= 400k) context windows so long chats do not
+   * re-read 500k–800k tokens on every turn. Pass 0 or Infinity to use `compactAt * contextWindow` only.
+   */
+  compactMaxTokens?: number;
 }
 
 const ZERO: TurnUsage = { requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, costUsd: 0 };
@@ -169,6 +175,33 @@ function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
     }, ms);
     signal.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+/**
+ * Token threshold past which `HarnessSession` compacts the conversation.
+ * Uses `compactAt * contextWindow`, capped by `compactMaxTokens` (or by default the model's lowest
+ * long-context pricing tier cliff, or 250k on >= 400k context windows). Returns 0 when compaction is off.
+ */
+export function compactionThreshold(
+  model: Pick<Model<Api>, "contextWindow" | "cost">,
+  compactAt = 0.8,
+  compactMaxTokens?: number,
+): number {
+  const window = model.contextWindow;
+  if (!(compactAt > 0) || !(window > 0)) return 0;
+  const shareLimit = compactAt * window;
+  if (compactMaxTokens !== undefined) {
+    return compactMaxTokens > 0 && Number.isFinite(compactMaxTokens)
+      ? Math.min(shareLimit, compactMaxTokens)
+      : shareLimit;
+  }
+  const tiers = (model.cost as { tiers?: ReadonlyArray<{ inputTokensAbove?: number }> } | undefined)?.tiers;
+  const cliffs = (tiers ?? [])
+    .map((tier) => tier.inputTokensAbove)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
+  if (cliffs.length > 0) return Math.min(shareLimit, Math.min(...cliffs));
+  if (window >= 400_000) return Math.min(shareLimit, 250_000);
+  return shareLimit;
 }
 
 /** Tokens a response's request and answer held; a message restored without usage (another engine's) counts none. */
@@ -272,7 +305,9 @@ export class HarnessSession {
     const keepaliveS = options.loadout.wire.anthropic?.keepalive_s;
     if (keepaliveS !== undefined && options.model.api === "anthropic-messages") {
       this.#keepalive = new CacheKeepAlive({
-        intervalMs: keepaliveS * 1000, maxPerGap: options.loadout.wire.anthropic?.keepalive_max ?? 12,
+        intervalMs: keepaliveS * 1000,
+        maxPerGap: options.loadout.wire.anthropic?.keepalive_max ?? 12,
+        idleMaxPerGap: options.loadout.wire.anthropic?.idle_keepalive_max ?? 4,
         base: options.fetch ?? globalThis.fetch.bind(globalThis),
         onPing: (usage, latencyMs, error) => this.#pingSink === undefined ? this.#billIdle(usage) : this.#pingSink(usage, latencyMs, error),
       });
@@ -322,6 +357,7 @@ export class HarnessSession {
     if (this.#closed) throw new Error("runTurn: the session is closed");
     if (this.#running) throw new Error("runTurn: a turn is already running");
     this.#running = true;
+    this.#keepalive?.setIdle(false);
     const model = this.#model;
     const loadout = this.#loadout;
     const thinking: ThinkingLevel = this.#effort === undefined ? "off" : thinkingLevelFor(model, this.#effort);
@@ -481,6 +517,7 @@ export class HarnessSession {
       this.#sideSink = undefined;
       this.#emit = undefined;
       this.#running = false;
+      this.#keepalive?.setIdle(true);
     }
   }
 
@@ -530,11 +567,10 @@ export class HarnessSession {
   }
 
   #overLine(messages: AgentMessage[]): boolean {
-    const share = this.#options.compactAt ?? 0.8;
-    const window = this.#model.contextWindow;
-    if (!(share > 0) || !(window > 0) || !messages.some((message) => message.role === "assistant")) return false;
+    const limit = compactionThreshold(this.#model, this.#options.compactAt ?? 0.8, this.#options.compactMaxTokens);
+    if (!(limit > 0) || !messages.some((message) => message.role === "assistant")) return false;
     const reserve = Math.min(this.#model.maxTokens || 32_000, 32_000);
-    return this.#sizeOf(messages) + reserve >= share * window;
+    return this.#sizeOf(messages) + reserve >= limit;
   }
 
   /**

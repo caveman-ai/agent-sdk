@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WorktreeEnv, createParetoRouter } from "../dist/lib.mjs";
+import { WorktreeEnv, compactionThreshold, createParetoRouter } from "../dist/lib.mjs";
 
 function makeTempRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "caveman-wt-test-"));
@@ -109,4 +109,33 @@ test("createParetoRouter classifies complexity, preserves prompt-cache stickines
   const fallback = await fusion.route({ prompt: "implement a new API endpoint" });
   assert.equal(fallback.source, "local_pareto");
   assert.equal(fallback.model, "anthropic/claude-sonnet-4-6");
+
+  // Context-size cache protection prevents downgrades past stickyTurns when warm context is large
+  const ctxRouter = createParetoRouter({ candidates, stickyTurns: 1, cacheProtectCtxTokens: 40_000 });
+  await ctxRouter.route({ threadId: "t-big", prompt: "design the distributed consensus architecture" });
+  await ctxRouter.route({ threadId: "t-big", prompt: "looks good, continue", ctxTokens: 50_000 }); // consumes stickyTurns=1
+  const protectedTurn = await ctxRouter.route({ threadId: "t-big", prompt: "looks good, continue", ctxTokens: 60_000 });
+  assert.equal(protectedTurn.model, "anthropic/claude-opus-4-6");
+  assert.equal(protectedTurn.source, "sticky_cache");
+  assert.equal(protectedTurn.stickyApplied, true);
+  // Small context past stickyTurns allows downgrade back to fast tier
+  const smallTurn = await ctxRouter.route({ threadId: "t-big", prompt: "looks good, continue", ctxTokens: 5_000 });
+  assert.equal(smallTurn.model, "anthropic/claude-haiku-4-5");
+});
+
+test("compactionThreshold caps large context windows below long-context pricing cliffs by default", () => {
+  // Standard 200k model without tier cliffs keeps 0.8 * window = 160k
+  assert.equal(compactionThreshold({ contextWindow: 200_000, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } } as never), 160_000);
+  // 1M model with a 200k tier cliff caps at 200k instead of 800k
+  assert.equal(
+    compactionThreshold({
+      contextWindow: 1_000_000,
+      cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25, tiers: [{ inputTokensAbove: 200_000, input: 10 }] },
+    } as never),
+    200_000,
+  );
+  // 1M model without explicit tier cliffs caps at 250k by default
+  assert.equal(compactionThreshold({ contextWindow: 1_000_000, cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 } } as never), 250_000);
+  // Explicit compactMaxTokens=0 opts out of ceiling and restores full 0.8 * window
+  assert.equal(compactionThreshold({ contextWindow: 1_000_000, cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 } } as never, 0.8, 0), 800_000);
 });

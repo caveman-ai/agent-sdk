@@ -37,6 +37,8 @@ export interface ParetoRouteInput {
   readonly previousFailure?: string;
   /** Explicit tier floor requested by the caller. */
   readonly minTier?: ModelTier;
+  /** Current conversation context size in tokens; used to avoid cold-cache model downgrades on warm threads. */
+  readonly ctxTokens?: number;
   /** Force re-evaluation instead of holding sticky prompt-cache affinity. */
   readonly forceReevaluate?: boolean;
 }
@@ -63,6 +65,11 @@ export interface ParetoRouterOptions {
    * model unless complexity escalates upward (default `4`). Set `0` to disable stickiness.
    */
   readonly stickyTurns?: number;
+  /**
+   * Context token threshold above which warm threads stay pinned to avoid paying a cold
+   * prompt-cache rewrite on a mid-thread downgrade (default `40_000`, `0` disables).
+   */
+  readonly cacheProtectCtxTokens?: number;
   /** Optional remote scorer (e.g. Caveman Cloud gateway policy) blended with local fallback. */
   readonly remoteScorer?: RemoteRouteScorer;
   /** Hard timeout for `remoteScorer` before failing open to local Pareto (default `1200` ms). */
@@ -142,6 +149,7 @@ export function createParetoRouter(options: ParetoRouterOptions): ParetoRouter {
   }
   const candidates = [...options.candidates];
   const stickyTurns = Math.max(0, options.stickyTurns ?? 4);
+  const cacheProtectCtxTokens = Math.max(0, options.cacheProtectCtxTokens ?? 40_000);
   const remoteTimeoutMs = Math.max(50, options.remoteTimeoutMs ?? 1200);
   const maxTrackedThreads = Math.max(16, options.maxTrackedThreads ?? 512);
 
@@ -199,17 +207,29 @@ export function createParetoRouter(options: ParetoRouterOptions): ParetoRouter {
     const { tier: desiredTier, reason } = classify(input);
 
     // Prompt-cache hysteresis: keep warm thread model when it already satisfies desiredTier.
-    if (input.threadId && stickyTurns > 0 && !input.forceReevaluate && !(input.retryAttempt && input.retryAttempt > 0) && !input.previousFailure) {
+    if (input.threadId && !input.forceReevaluate && !(input.retryAttempt && input.retryAttempt > 0) && !input.previousFailure) {
       const existing = threadAffinity.get(input.threadId);
-      if (existing && existing.remainingSticky > 0 && TIER_RANK[existing.candidate.tier] >= TIER_RANK[desiredTier]) {
-        existing.remainingSticky -= 1;
-        return {
-          model: existing.candidate.model,
-          tier: existing.candidate.tier,
-          reason: `prompt-cache sticky (${reason})`,
-          source: "sticky_cache",
-          stickyApplied: true,
-        };
+      if (existing && TIER_RANK[existing.candidate.tier] >= TIER_RANK[desiredTier]) {
+        const highCtxProtect = cacheProtectCtxTokens > 0 && (input.ctxTokens ?? 0) >= cacheProtectCtxTokens;
+        if (stickyTurns > 0 && existing.remainingSticky > 0) {
+          existing.remainingSticky -= 1;
+          return {
+            model: existing.candidate.model,
+            tier: existing.candidate.tier,
+            reason: `prompt-cache sticky (${reason})`,
+            source: "sticky_cache",
+            stickyApplied: true,
+          };
+        }
+        if (highCtxProtect) {
+          return {
+            model: existing.candidate.model,
+            tier: existing.candidate.tier,
+            reason: `prompt-cache context protect (${reason})`,
+            source: "sticky_cache",
+            stickyApplied: true,
+          };
+        }
       }
     }
 

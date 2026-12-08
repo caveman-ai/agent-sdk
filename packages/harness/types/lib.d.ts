@@ -479,6 +479,7 @@ export interface HarnessSessionOptions {
   gate?: GateConfig;
   fetch?: typeof fetch;
   compactAt?: number;
+  compactMaxTokens?: number;
 }
 export declare class HarnessSession {
   constructor(options: HarnessSessionOptions);
@@ -493,6 +494,11 @@ export declare class HarnessSession {
   close(): Promise<void>;
 }
 export declare function isCompactionSummary(text: string): boolean;
+export declare function compactionThreshold(
+  model: Pick<HarnessModel, "contextWindow" | "cost">,
+  compactAt?: number,
+  compactMaxTokens?: number,
+): number;
 /** Messages another surface or engine left, with calls of tools not in `declared` (and their results) as text. */
 export declare function portableMessages(messages: readonly unknown[], declared: ReadonlySet<string>): HarnessMessage[];
 
@@ -580,6 +586,7 @@ export interface ParetoRouteInput {
   readonly retryAttempt?: number;
   readonly previousFailure?: string;
   readonly minTier?: ModelTier;
+  readonly ctxTokens?: number;
   readonly forceReevaluate?: boolean;
 }
 
@@ -601,6 +608,7 @@ export interface RemoteRouteScorer {
 export interface ParetoRouterOptions {
   readonly candidates: ReadonlyArray<ParetoCandidate>;
   readonly stickyTurns?: number;
+  readonly cacheProtectCtxTokens?: number;
   readonly remoteScorer?: RemoteRouteScorer;
   readonly remoteTimeoutMs?: number;
   readonly maxTrackedThreads?: number;
