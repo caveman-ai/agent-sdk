@@ -57,6 +57,7 @@ export function useThread({ api, threadId, tail = 80 }) {
 
   const [state, setState] = useState(THREAD_INITIAL_STATE);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [connectionError, setConnectionError] = useState(null);
   const sourceRef = useRef(null);
   const scopeRef = useRef(null);
   const activeScope = () => {
@@ -89,22 +90,27 @@ export function useThread({ api, threadId, tail = 80 }) {
     let cancelled = false;
     const scope = scopeRef.current;
     setLoadingOlder(false);
+    setConnectionError(null);
     batch.cancel();
     setState({ ...THREAD_INITIAL_STATE, seenSeqs: new Set(), status: "connecting" });
 
     let initializing = null;
+    let snapshotLoaded = false;
+    let newestSeq = 0;
+    let finishOpening = null;
     async function hydrateAndConnect() {
-      let snapshotLoaded = false;
       try {
-        const res = await fetch(threadPath(api, threadId, `/snapshot?tail=${encodeURIComponent(String(tail))}`), {
-          credentials: "same-origin",
-        });
-        if (!res.ok) throw new Error(`snapshot_failed:${res.status}`);
-        const snapshot = await res.json();
-        if (cancelled) return false;
-        const newestSeq = typeof snapshot.newestSeq === "number" ? snapshot.newestSeq : 0;
-        setState(hydrateThreadSnapshot(snapshot));
-        snapshotLoaded = true;
+        if (!snapshotLoaded) {
+          const res = await fetch(threadPath(api, threadId, `/snapshot?tail=${encodeURIComponent(String(tail))}`), {
+            credentials: "same-origin",
+          });
+          if (!res.ok) throw new Error(`snapshot_failed:${res.status}`);
+          const snapshot = await res.json();
+          if (cancelled) return false;
+          newestSeq = typeof snapshot.newestSeq === "number" ? snapshot.newestSeq : 0;
+          setState(hydrateThreadSnapshot(snapshot));
+          snapshotLoaded = true;
+        }
         if (typeof EventSource === "undefined") throw new Error("EventSource unavailable");
         const streamUrl = threadPath(api, threadId, `/events?after=${encodeURIComponent(String(newestSeq))}`);
         const source = new EventSource(streamUrl, { withCredentials: true });
@@ -118,39 +124,60 @@ export function useThread({ api, threadId, tail = 80 }) {
           } catch {
             return;
           }
+          if (typeof parsed?.type === "string" && !parsed.type.endsWith(".delta") && Number.isSafeInteger(parsed.seq) && parsed.seq > newestSeq) {
+            newestSeq = parsed.seq;
+          }
+          // Keep queued projections when reconnecting: the resume cursor includes them.
           batch.push((prev) => reduceThreadEvent(prev, parsed));
         };
 
-        source.onerror = () => {
-          if (cancelled || sourceRef.current !== source || source.readyState !== EventSource.CLOSED) return;
-          scope.hydrated = false;
-          source.close();
-          if (sourceRef.current === source) sourceRef.current = null;
-          batch.push((prev) => ({
-            ...prev,
-            status: "error",
-            phase: "error",
-            error: { code: "stream_closed", message: "Event stream closed unexpectedly." },
-          }));
-        };
-        scope.hydrated = true;
-        return true;
+        return await new Promise(resolve => {
+          let settled = false;
+          const finish = ready => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (finishOpening === finish) finishOpening = null;
+            resolve(ready);
+          };
+          const timer = setTimeout(() => {
+            if (!cancelled && sourceRef.current === source) {
+              source.close();
+              sourceRef.current = null;
+              scope.hydrated = false;
+              setConnectionError({ code: "stream_failed", message: "Event stream connection timed out." });
+            }
+            finish(false);
+          }, 10_000);
+          finishOpening = finish;
+          source.onopen = () => {
+            if (cancelled || sourceRef.current !== source) return;
+            scope.hydrated = true;
+            setConnectionError(null);
+            finish(true);
+          };
+          source.onerror = () => {
+            if (cancelled || sourceRef.current !== source) return;
+            scope.hydrated = false;
+            if (source.readyState !== EventSource.CLOSED) return;
+            source.close();
+            sourceRef.current = null;
+            setConnectionError({ code: "stream_closed", message: "Event stream closed unexpectedly." });
+            finish(false);
+          };
+        });
       } catch (err) {
         if (cancelled) return false;
         scope.hydrated = false;
-        setState((prev) => ({
-          ...prev,
-          status: "error",
-          phase: "error",
-          error: { code: snapshotLoaded ? "stream_failed" : "snapshot_failed", message: String(err) },
-        }));
+        setConnectionError({ code: snapshotLoaded ? "stream_failed" : "snapshot_failed", message: String(err) });
         return false;
       }
     }
 
     scope.retryInitialization = () => {
       if (initializing) return initializing;
-      batch.cancel();
+      sourceRef.current?.close();
+      sourceRef.current = null;
       const attempt = hydrateAndConnect();
       initializing = attempt;
       void attempt.then(() => { if (initializing === attempt) initializing = null; });
@@ -162,6 +189,7 @@ export function useThread({ api, threadId, tail = 80 }) {
 
     return () => {
       cancelled = true;
+      finishOpening?.(false);
       sourceRef.current?.close();
       sourceRef.current = null;
       batch.cancel();
@@ -216,6 +244,7 @@ export function useThread({ api, threadId, tail = 80 }) {
       }
     }
     if (scopeRef.current !== scope) throw new Error("cave_react_thread_view_changed");
+    if (!scope.hydrated) throw new Error("cave_react_thread_not_ready");
     const optimisticId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const mode = options.mode ?? "follow_up";
 
@@ -293,6 +322,7 @@ export function useThread({ api, threadId, tail = 80 }) {
 
   return {
     ...state,
+    ...(connectionError ? { status: "error", phase: "error", error: connectionError } : {}),
     loadingOlder,
     loadOlder,
     send,
