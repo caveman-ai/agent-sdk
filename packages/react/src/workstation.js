@@ -76,10 +76,12 @@ export function useThread({ api, threadId, tail = 80 }) {
   useInsertionEffect(() => {
     const scope = { api, threadId, loadingOlder: false, hydrated: false };
     scope.ready = new Promise(resolve => { scope.finishHydration = resolve; });
+    scope.closed = new Promise(resolve => { scope.finishClose = resolve; });
     scopeRef.current = scope;
     return () => {
       if (scopeRef.current === scope) scopeRef.current = null;
       scope.finishHydration(false);
+      scope.finishClose(false);
     };
   }, [api, threadId, tail]);
 
@@ -90,60 +92,73 @@ export function useThread({ api, threadId, tail = 80 }) {
     batch.cancel();
     setState({ ...THREAD_INITIAL_STATE, seenSeqs: new Set(), status: "connecting" });
 
+    let initializing = null;
     async function hydrateAndConnect() {
-      let newestSeq = 0;
+      let snapshotLoaded = false;
       try {
         const res = await fetch(threadPath(api, threadId, `/snapshot?tail=${encodeURIComponent(String(tail))}`), {
           credentials: "same-origin",
         });
         if (!res.ok) throw new Error(`snapshot_failed:${res.status}`);
         const snapshot = await res.json();
-        if (cancelled) return;
-        newestSeq = typeof snapshot.newestSeq === "number" ? snapshot.newestSeq : 0;
+        if (cancelled) return false;
+        const newestSeq = typeof snapshot.newestSeq === "number" ? snapshot.newestSeq : 0;
         setState(hydrateThreadSnapshot(snapshot));
+        snapshotLoaded = true;
+        if (typeof EventSource === "undefined") throw new Error("EventSource unavailable");
+        const streamUrl = threadPath(api, threadId, `/events?after=${encodeURIComponent(String(newestSeq))}`);
+        const source = new EventSource(streamUrl, { withCredentials: true });
+        sourceRef.current = source;
+
+        source.onmessage = (message) => {
+          if (cancelled || sourceRef.current !== source) return;
+          let parsed;
+          try {
+            parsed = JSON.parse(message.data);
+          } catch {
+            return;
+          }
+          batch.push((prev) => reduceThreadEvent(prev, parsed));
+        };
+
+        source.onerror = () => {
+          if (cancelled || sourceRef.current !== source || source.readyState !== EventSource.CLOSED) return;
+          scope.hydrated = false;
+          source.close();
+          if (sourceRef.current === source) sourceRef.current = null;
+          batch.push((prev) => ({
+            ...prev,
+            status: "error",
+            phase: "error",
+            error: { code: "stream_closed", message: "Event stream closed unexpectedly." },
+          }));
+        };
         scope.hydrated = true;
-        scope.finishHydration(true);
+        return true;
       } catch (err) {
-        if (cancelled) return;
+        if (cancelled) return false;
+        scope.hydrated = false;
         setState((prev) => ({
           ...prev,
           status: "error",
           phase: "error",
-          error: { code: "snapshot_failed", message: String(err) },
+          error: { code: snapshotLoaded ? "stream_failed" : "snapshot_failed", message: String(err) },
         }));
-        // A failed snapshot must not prevent sending a new message.
-        scope.finishHydration(true);
-        return;
+        return false;
       }
-
-      if (cancelled || typeof EventSource === "undefined") return;
-      const streamUrl = threadPath(api, threadId, `/events?after=${encodeURIComponent(String(newestSeq))}`);
-      const source = new EventSource(streamUrl, { withCredentials: true });
-      sourceRef.current = source;
-
-      source.onmessage = (message) => {
-        if (cancelled) return;
-        let parsed;
-        try {
-          parsed = JSON.parse(message.data);
-        } catch {
-          return;
-        }
-        batch.push((prev) => reduceThreadEvent(prev, parsed));
-      };
-
-      source.onerror = () => {
-        if (cancelled || source.readyState !== EventSource.CLOSED) return;
-        batch.push((prev) => ({
-          ...prev,
-          status: "error",
-          phase: "error",
-          error: { code: "stream_closed", message: "Event stream closed unexpectedly." },
-        }));
-      };
     }
 
-    void hydrateAndConnect();
+    scope.retryInitialization = () => {
+      if (initializing) return initializing;
+      batch.cancel();
+      const attempt = hydrateAndConnect();
+      initializing = attempt;
+      void attempt.then(() => { if (initializing === attempt) initializing = null; });
+      return attempt;
+    };
+    void scope.retryInitialization().then(ready => {
+      if (!cancelled) scope.finishHydration(ready);
+    });
 
     return () => {
       cancelled = true;
@@ -191,9 +206,16 @@ export function useThread({ api, threadId, tail = 80 }) {
     const trimmed = String(text ?? "").trim();
     if (!trimmed) throw new Error("cave_react_input_required");
     const scope = activeScope();
-    if (!scope || (!scope.hydrated && !(await scope.ready)) || scopeRef.current !== scope) {
-      throw new Error("cave_react_thread_view_changed");
+    if (!scope) throw new Error("cave_react_thread_view_changed");
+    if (!scope.hydrated) {
+      await scope.ready;
+      if (scopeRef.current !== scope) throw new Error("cave_react_thread_view_changed");
+      if (!scope.hydrated && !(await Promise.race([scope.retryInitialization(), scope.closed]))) {
+        if (scopeRef.current !== scope) throw new Error("cave_react_thread_view_changed");
+        throw new Error("cave_react_thread_not_ready");
+      }
     }
+    if (scopeRef.current !== scope) throw new Error("cave_react_thread_view_changed");
     const optimisticId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const mode = options.mode ?? "follow_up";
 
