@@ -179,7 +179,11 @@ function composeGateProviders(
     async requestApproval(request, signal) {
       const parentDecision = await parentProvider.requestApproval(request, signal);
       if (parentDecision.status !== "approved") return parentDecision;
-      return childProvider.requestApproval(request, signal);
+      const childRequest =
+        request.idempotencyKey !== undefined
+          ? { ...request, idempotencyKey: `${request.idempotencyKey}:child` }
+          : request;
+      return childProvider.requestApproval(childRequest, signal);
     },
   };
 }
@@ -366,7 +370,7 @@ function makeSubagentDispatcher(params: {
       const gatedChildStream: HarnessStreamFn = childMaxUsd === undefined
         ? childStream
         : (reqModel, reqContext, reqOpts) => {
-            if (childOwnObservedUsd + childLedger.spentUsd >= childMaxUsd) {
+            if (childOwnObservedUsd + childLedger.spentUsd + childLedger.reservedUsd >= childMaxUsd) {
               treeBudgetStopped = true;
               childTurnAbort.abort(new Error("budget_usd"));
               throw new Error("budget_usd");
