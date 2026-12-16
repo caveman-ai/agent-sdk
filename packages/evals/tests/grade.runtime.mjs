@@ -297,6 +297,31 @@ test("custom_webhook non-2xx fails closed even with passed:true body", async () 
   assert.equal((await grade({ type: "custom_webhook", url: "http://hook.example.com/x" }, {}, deps)).passed, false);
 });
 
+for (const [grader, status] of [
+  [{ type: "custom_webhook", url: "https://hook.example.com/x" }, 302],
+  [{ type: "custom_webhook", url: "https://hook.example.com/x" }, 503],
+  [{ type: "llm_judge", rubric: "Correct?", gateway_url: "https://gw.example.com" }, 302],
+  [{ type: "llm_score", rubric: "Correct?", min_score: 0.5, gateway_url: "https://gw.example.com" }, 503],
+]) {
+  test(grader.type + " cancels the unused " + status + " body without waiting for cleanup", async () => {
+    let cancellations = 0;
+    const body = new ReadableStream({
+      cancel() {
+        cancellations++;
+        return status === 302 ? new Promise(() => {}) : Promise.reject(new Error("stream closed"));
+      },
+    });
+    const result = await grade(grader, "sample", {
+      ssrfCheck: permissiveSsrf,
+      resolutionPinnedFetch: async () => new Response(body, { status }),
+      networkTimeoutMs: 500,
+    });
+    assert.equal(result.passed, false);
+    assert.match(result.reason, status === 302 ? /redirect refused \(302\)/ : /non-2xx \(503\)/);
+    assert.equal(cancellations, 1);
+  });
+}
+
 test("custom_webhook redirect fails closed and is never followed", async () => {
   // The SSRF guard only saw the url the operator supplied. A 302 to somewhere it
   // never checked is refused, even though the redirect target would have passed.
