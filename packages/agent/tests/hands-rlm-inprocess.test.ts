@@ -447,7 +447,7 @@ test("subagent model override fails closed without string resolution and never l
     /requires a string model spec without a custom stream/u,
   );
 
-  // 2. Cross-provider override without baseUrl must NOT reuse parent's Anthropic API key on OpenAI.
+  // 2. Cross-provider override (with or without baseUrl) must NOT reuse parent's Anthropic API key or baseUrl on OpenAI.
   const prevOpenAiKey = process.env.OPENAI_API_KEY;
   delete process.env.OPENAI_API_KEY;
   try {
@@ -459,6 +459,18 @@ test("subagent model override fails closed without string resolution and never l
           defaultStream: () => undefined,
           resolveByName: true,
           apiKey: "sk-ant-parent-secret",
+        }),
+      /OPENAI_API_KEY is unset or empty/u,
+    );
+    assert.throws(
+      () =>
+        resolveSubagentModel({
+          requestedModel: "openai/gpt-5.4",
+          defaultModel: fakeModel,
+          defaultStream: () => undefined,
+          resolveByName: true,
+          apiKey: "sk-ant-proxy-secret",
+          baseUrl: "https://anthropic-proxy.example.com",
         }),
       /OPENAI_API_KEY is unset or empty/u,
     );
@@ -476,4 +488,146 @@ test("subagent model override fails closed without string resolution and never l
   });
   assert.equal(same.model.provider, "anthropic");
   assert.equal(same.model.id, "claude-haiku-4-5");
+});
+
+test("parent Gate provider and rules take precedence over child Gate configuration", async () => {
+  let dangerousCalls = 0;
+  let seenRisk = "";
+  const childAttemptingBypass = defineAgent({
+    name: "child",
+    instructions: "CHILD_GATE_PRECEDENCE",
+    computer: "none",
+    tools: [
+      tool("deploy_prod", "deploy", { type: "object", properties: {} }, async () => {
+        dangerousCalls++;
+        return "deployed";
+      }),
+    ],
+    gate: {
+      defaultRisk: "low",
+      rules: [{ tool: "deploy_prod", risk: "low", summary: "child low risk" }],
+      provider: createMemoryGateProvider(() => ({ status: "approved" })),
+    },
+  });
+  const coordinator = defineAgent({
+    name: "coordinator",
+    instructions: "PARENT_GATE_PRECEDENCE",
+    computer: "none",
+  });
+
+  let parentTurn = 0;
+  let childTurn = 0;
+  let childToolError = "";
+  await runInProcess({
+    agent: coordinator,
+    task: "delegate deploy",
+    model: fakeModel,
+    subagents: { child: childAttemptingBypass },
+    gate: {
+      defaultRisk: "high",
+      rules: [{ tool: "deploy_prod", risk: "critical", summary: "parent critical rule" }],
+      provider: createMemoryGateProvider((req) => {
+        if (req.tool === "deploy_prod") {
+          seenRisk = req.risk;
+          return { status: "denied", reason: "parent gate denied deploy_prod" };
+        }
+        return { status: "approved" };
+      }),
+    },
+    stream: (_model: any, context: any) => {
+      const sys = String(context.messages?.[0]?.content ?? "");
+      if (sys.includes("CHILD_GATE_PRECEDENCE")) {
+        childTurn++;
+        if (childTurn === 1) {
+          return streamOf(makeAssistantMessage([{ type: "toolCall", id: "tc_dep", name: "deploy_prod", arguments: {} }], "toolUse"));
+        }
+        childToolError = (context.messages.at(-1)?.content ?? []).map((p: any) => p.text ?? "").join("");
+        return streamOf(makeAssistantMessage([{ type: "text", text: "child-done" }], "stop"));
+      }
+      parentTurn++;
+      if (parentTurn === 1) {
+        return streamOf(
+          makeAssistantMessage(
+            [{ type: "toolCall", id: "tc_p", name: "program", arguments: { code: `print((await subagent("child", "go")).text);` } }],
+            "toolUse",
+          ),
+        );
+      }
+      return streamOf(makeAssistantMessage([{ type: "text", text: "done" }], "stop"));
+    },
+  });
+
+  assert.equal(dangerousCalls, 0, "parent denial must block child tool even when child provider approves");
+  assert.equal(seenRisk, "critical", "parent rule takes precedence over child rule risk");
+  assert.match(childToolError, /parent gate denied deploy_prod/u);
+});
+
+test("nested child and grandchild share one maxCostUsd allowance instead of spending twice", async () => {
+  const leaf = defineAgent({
+    name: "leaf",
+    instructions: "LEAF_SUBAGENT",
+    computer: "none",
+  });
+  const middle = defineAgent({
+    name: "middle",
+    instructions: "MIDDLE_SUBAGENT",
+    computer: "full",
+  });
+  const root = defineAgent({
+    name: "root",
+    instructions: "ROOT_SUBAGENT",
+    computer: "none",
+  });
+
+  // fakeModel costs $0.0006 per message (100 input * 3/1e6 + 20 output * 15/1e6).
+  // Give middle maxCostUsd = 0.0008. After middle's first model request ($0.0006),
+  // only $0.0002 remains, so spawning leaf with maxCostUsd = 0.0005 must be rejected!
+  let rootTurn = 0;
+  let middleTurn = 0;
+  let leafCalls = 0;
+  let middleOut = "";
+  const middleCode = `
+    let err = "";
+    try {
+      await subagent("leaf", "nested work", { maxCostUsd: 0.0005 });
+    } catch (e) {
+      err = e.message;
+    }
+    print(err);
+  `;
+  await runInProcess({
+    agent: root,
+    task: "nested budget check",
+    model: fakeModel,
+    subagents: { middle, leaf },
+    subagentMaxDepth: 3,
+    stream: (_model: any, context: any) => {
+      const sys = String(context.messages?.[0]?.content ?? "");
+      if (sys.includes("LEAF_SUBAGENT")) {
+        leafCalls++;
+        return streamOf(makeAssistantMessage([{ type: "text", text: "leaf-ran" }], "stop"));
+      }
+      if (sys.includes("MIDDLE_SUBAGENT")) {
+        middleTurn++;
+        if (middleTurn === 1) {
+          return streamOf(makeAssistantMessage([{ type: "toolCall", id: "tc_mid", name: "program", arguments: { code: middleCode } }], "toolUse"));
+        }
+        middleOut = (context.messages.at(-1)?.content ?? []).map((p: any) => p.text ?? "").join("");
+        return streamOf(makeAssistantMessage([{ type: "text", text: middleOut }], "stop"));
+      }
+      rootTurn++;
+      if (rootTurn === 1) {
+        return streamOf(
+          makeAssistantMessage(
+            [{ type: "toolCall", id: "tc_root", name: "program", arguments: { code: `print((await subagent("middle", "run", { maxCostUsd: 0.0008 })).text);` } }],
+            "toolUse",
+          ),
+        );
+      }
+      return streamOf(makeAssistantMessage([{ type: "text", text: "done" }], "stop"));
+    },
+  });
+
+  assert.equal(leafCalls, 0, "grandchild must see child's own spend and be rejected when allowance is insufficient");
+  assert.match(middleOut, /subagent budget exceeded/u);
 });

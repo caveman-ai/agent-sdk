@@ -170,8 +170,8 @@ export function clauseCallOf(
   return sideClient(loadout, resolveSideModel(spec, modelOptions, resolved, steps, "clause_steps"), effort);
 }
 
-const ZERO_COST_PROBE = (input: number, output: number): Usage => ({
-  input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output,
+const ZERO_COST_PROBE = (input: number, output: number, cacheWrite = 0): Usage => ({
+  input, output, cacheRead: 0, cacheWrite, totalTokens: input + output + cacheWrite,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 });
 
@@ -232,7 +232,11 @@ function programAskOf(loadout: Loadout, options: RunOptions, resolved: ReturnTyp
         throw new Error(`ask: maxCostUsd requires a known price for ${target.side.model.provider}/${target.side.model.id}`);
       }
       const estInputTokens = estimateTokens(`${systemPrompt}\n${prompt}`, "dense");
-      const estInputCost = costOf(target.side.model, ZERO_COST_PROBE(estInputTokens, 0), loadout.prices) ?? 0;
+      const plainInputCost = costOf(target.side.model, ZERO_COST_PROBE(estInputTokens, 0), loadout.prices) ?? 0;
+      const cacheWriteCost = loadout.wire.cache_retention === "none"
+        ? 0
+        : (costOf(target.side.model, ZERO_COST_PROBE(0, 0, estInputTokens), loadout.prices) ?? 0);
+      const estInputCost = Math.max(plainInputCost, cacheWriteCost);
       if (estInputCost > maxCostUsd) {
         throw new Error(`ask: estimated input cost ($${estInputCost.toFixed(6)}) exceeds maxCostUsd ($${maxCostUsd.toFixed(6)})`);
       }

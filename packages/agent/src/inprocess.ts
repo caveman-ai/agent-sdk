@@ -125,6 +125,7 @@ export interface InProcessRunOptions {
 interface SubagentLedger {
   spentUsd: number;
   reservedUsd: number;
+  readonly externalSpent?: () => number;
   readonly maxBudgetUsd: number | undefined;
   readonly maxDepth: number;
 }
@@ -133,20 +134,71 @@ function hasKnownModelPrice(model: HarnessModel): boolean {
   return (model.cost?.input ?? 0) > 0 || (model.cost?.output ?? 0) > 0;
 }
 
+function estimateAssistantUsageCost(model: HarnessModel, usage: unknown): number {
+  const u = usage as { input?: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined;
+  const cost = model.cost;
+  if (u === undefined || cost === undefined) return 0;
+  return (
+    ((u.input ?? 0) * cost.input +
+      (u.output ?? 0) * cost.output +
+      (u.cacheRead ?? 0) * cost.cacheRead +
+      (u.cacheWrite ?? 0) * cost.cacheWrite) /
+    1_000_000
+  );
+}
+
+const GATE_RISK_RANK: Readonly<Record<NonNullable<GateConfig["defaultRisk"]>, number>> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+  critical: 3,
+};
+
+function stricterRisk(
+  left: GateConfig["defaultRisk"],
+  right: GateConfig["defaultRisk"],
+): GateConfig["defaultRisk"] {
+  if (left === undefined) return right;
+  if (right === undefined) return left;
+  return GATE_RISK_RANK[left] >= GATE_RISK_RANK[right] ? left : right;
+}
+
+function composeGateProviders(
+  parentGate: GateConfig | undefined,
+  childGate: GateConfig | undefined,
+): GateProvider | undefined {
+  const parentNeedsProvider =
+    parentGate !== undefined && ((parentGate.rules?.length ?? 0) > 0 || parentGate.requireAll === true);
+  // A fail-closed parent gate with no provider must remain fail-closed even if the child supplies a provider.
+  if (parentNeedsProvider && parentGate.provider === undefined) return undefined;
+  const parentProvider = parentGate?.provider;
+  const childProvider = childGate?.provider;
+  if (parentProvider === undefined) return childProvider;
+  if (childProvider === undefined || childProvider === parentProvider) return parentProvider;
+  return {
+    async requestApproval(request, signal) {
+      const parentDecision = await parentProvider.requestApproval(request, signal);
+      if (parentDecision.status !== "approved") return parentDecision;
+      return childProvider.requestApproval(request, signal);
+    },
+  };
+}
+
 function mergeChildGate(
   surfaceRules: readonly GateRule[],
   childGate: GateConfig | undefined,
   parentGate: GateConfig | undefined,
 ): GateConfig | undefined {
   if (surfaceRules.length === 0 && childGate === undefined && parentGate === undefined) return undefined;
+  // Parent rules come first so a child rule cannot downgrade a stricter parent rule's risk or action.
   const rules: GateRule[] = [
+    ...(parentGate?.rules ?? []),
     ...surfaceRules,
     ...(childGate?.rules ?? []),
-    ...(parentGate?.rules ?? []),
   ];
-  const provider = childGate?.provider ?? parentGate?.provider;
+  const provider = composeGateProviders(parentGate, childGate);
   const requireAll = Boolean(childGate?.requireAll) || Boolean(parentGate?.requireAll);
-  const defaultRisk = childGate?.defaultRisk ?? parentGate?.defaultRisk;
+  const defaultRisk = stricterRisk(parentGate?.defaultRisk, childGate?.defaultRisk);
   const timeoutMs =
     childGate?.timeoutMs !== undefined && parentGate?.timeoutMs !== undefined
       ? Math.min(childGate.timeoutMs, parentGate.timeoutMs)
@@ -154,24 +206,23 @@ function mergeChildGate(
   const onRequest =
     childGate?.onRequest !== undefined && parentGate?.onRequest !== undefined
       ? (req: Parameters<NonNullable<GateConfig["onRequest"]>>[0]) => {
-          childGate.onRequest!(req);
           parentGate.onRequest!(req);
+          childGate.onRequest!(req);
         }
-      : (childGate?.onRequest ?? parentGate?.onRequest);
+      : (parentGate?.onRequest ?? childGate?.onRequest);
   const onDecision =
     childGate?.onDecision !== undefined && parentGate?.onDecision !== undefined
       ? (
           req: Parameters<NonNullable<GateConfig["onDecision"]>>[0],
           dec: Parameters<NonNullable<GateConfig["onDecision"]>>[1],
         ) => {
-          childGate.onDecision!(req, dec);
           parentGate.onDecision!(req, dec);
+          childGate.onDecision!(req, dec);
         }
-      : (childGate?.onDecision ?? parentGate?.onDecision);
-  return {
+      : (parentGate?.onDecision ?? childGate?.onDecision);
+  const merged: GateConfig = {
     ...(parentGate ?? {}),
     ...(childGate ?? {}),
-    ...(provider === undefined ? {} : { provider }),
     ...(defaultRisk === undefined ? {} : { defaultRisk }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(onRequest === undefined ? {} : { onRequest }),
@@ -179,6 +230,11 @@ function mergeChildGate(
     rules,
     requireAll,
   };
+  if (provider === undefined) {
+    const { provider: _drop, ...withoutProvider } = merged;
+    return withoutProvider;
+  }
+  return { ...merged, provider };
 }
 
 export function resolveSubagentModel(params: {
@@ -204,10 +260,9 @@ export function resolveSubagentModel(params: {
   const slash = requestedModel.indexOf("/");
   const requestedProvider = slash > 0 ? requestedModel.slice(0, slash) : "";
   const sameProvider = requestedProvider === defaultModel.provider;
-  const reuseParentAuth = sameProvider || baseUrl !== undefined;
   return resolveHarnessModel(requestedModel, {
-    ...(reuseParentAuth && apiKey !== undefined ? { apiKey } : {}),
-    ...(baseUrl !== undefined ? { baseUrl } : {}),
+    ...(sameProvider && apiKey !== undefined ? { apiKey } : {}),
+    ...(sameProvider && baseUrl !== undefined ? { baseUrl } : {}),
   });
 }
 
@@ -235,13 +290,14 @@ function makeSubagentDispatcher(params: {
     let reserve = 0;
     let childMaxUsd: number | undefined;
     if (params.ledger.maxBudgetUsd !== undefined) {
-      const remaining = params.ledger.maxBudgetUsd - (params.ledger.spentUsd + params.ledger.reservedUsd);
+      const committedSpent = params.ledger.spentUsd + (params.ledger.externalSpent?.() ?? 0);
+      const remaining = params.ledger.maxBudgetUsd - (committedSpent + params.ledger.reservedUsd);
       if (opts.maxCostUsd === undefined) {
         if (remaining <= 0) {
           const hint = params.ledger.reservedUsd > 0 ? "; pass maxCostUsd to partition subagentBudgetUsd across concurrent calls" : "";
           throw new CavemanError(
             "budget_exceeded",
-            `subagent budget exceeded: spent=$${params.ledger.spentUsd.toFixed(4)} reserved=$${params.ledger.reservedUsd.toFixed(4)} max=$${params.ledger.maxBudgetUsd.toFixed(4)}${hint}`,
+            `subagent budget exceeded: spent=$${committedSpent.toFixed(4)} reserved=$${params.ledger.reservedUsd.toFixed(4)} max=$${params.ledger.maxBudgetUsd.toFixed(4)}${hint}`,
           );
         }
         reserve = remaining;
@@ -250,7 +306,7 @@ function makeSubagentDispatcher(params: {
         if (opts.maxCostUsd > remaining) {
           throw new CavemanError(
             "budget_exceeded",
-            `subagent budget exceeded: spent=$${params.ledger.spentUsd.toFixed(4)} reserved=$${params.ledger.reservedUsd.toFixed(4)} requested=$${opts.maxCostUsd.toFixed(4)} max=$${params.ledger.maxBudgetUsd.toFixed(4)}`,
+            `subagent budget exceeded: spent=$${committedSpent.toFixed(4)} reserved=$${params.ledger.reservedUsd.toFixed(4)} requested=$${opts.maxCostUsd.toFixed(4)} max=$${params.ledger.maxBudgetUsd.toFixed(4)}`,
           );
         }
         reserve = opts.maxCostUsd;
@@ -284,11 +340,13 @@ function makeSubagentDispatcher(params: {
       const childLoadout = childDef.computer && childDef.computer !== "none" ? appLoadoutFor(childModel) : childPresets.general;
       const childSurface = inProcessSurface(childDef);
       const childGate = mergeChildGate(childSurface.gateRules, childDef.gate, params.gate);
+      let childOwnObservedUsd = 0;
       const childLedger: SubagentLedger = childMaxUsd === undefined
         ? params.ledger
         : {
             spentUsd: 0,
             reservedUsd: 0,
+            externalSpent: () => childOwnObservedUsd,
             maxBudgetUsd: childMaxUsd,
             maxDepth: params.ledger.maxDepth,
           };
@@ -300,11 +358,26 @@ function makeSubagentDispatcher(params: {
             depth: params.depth + 1,
           })
         : undefined;
+      const childTurnAbort = new AbortController();
+      const onParentAbort = () => childTurnAbort.abort(opts.signal.reason);
+      if (opts.signal.aborted) childTurnAbort.abort(opts.signal.reason);
+      opts.signal.addEventListener("abort", onParentAbort, { once: true });
+      let treeBudgetStopped = false;
+      const gatedChildStream: HarnessStreamFn = childMaxUsd === undefined
+        ? childStream
+        : (reqModel, reqContext, reqOpts) => {
+            if (childOwnObservedUsd + childLedger.spentUsd >= childMaxUsd) {
+              treeBudgetStopped = true;
+              childTurnAbort.abort(new Error("budget_usd"));
+              throw new Error("budget_usd");
+            }
+            return childStream(reqModel, reqContext, reqOpts);
+          };
       const childSession = new HarnessSession({
         env: childEnv,
         loadout: childLoadout,
         model: childModel,
-        stream: childStream,
+        stream: gatedChildStream,
         instructions: childSurface.instructions,
         tools: childSurface.tools,
         ...(childGate === undefined ? {} : { gate: childGate }),
@@ -320,10 +393,23 @@ function makeSubagentDispatcher(params: {
                 ...(opts.maxTurns === undefined ? {} : { requests: opts.maxTurns }),
               };
         const outcome = await childSession.runTurn(task, {
-          signal: opts.signal,
+          signal: childTurnAbort.signal,
           ...(childBudgets === undefined ? {} : { budgets: childBudgets }),
+          onEvent: (ev: HarnessSessionEvent) => {
+            if (ev.type === "pi" && ev.event.type === "message_end") {
+              const msg = ev.event.message as { role?: string; usage?: unknown } | undefined;
+              if (msg?.role === "assistant") {
+                childOwnObservedUsd += estimateAssistantUsageCost(childModel, msg.usage);
+              }
+            } else if (ev.type === "side_usage" && ev.usage.costUsd !== null) {
+              childOwnObservedUsd += ev.usage.costUsd;
+            }
+          },
         });
         if (childMaxUsd !== undefined && outcome.usage.costUsd === null) {
+          // Charge the full reserved allowance fail-closed so unpriced execution never refunds its reservation.
+          const charged = childLedger === params.ledger ? reserve : Math.max(reserve, childLedger.spentUsd);
+          params.ledger.spentUsd += charged;
           throw new CavemanError(
             "unpriced_model",
             `subagent USD cap requires a known price for ${childModel.provider}/${childModel.id}`,
@@ -332,6 +418,7 @@ function makeSubagentDispatcher(params: {
         const ownCostUsd = outcome.usage.costUsd ?? 0;
         const totalCostUsd = childLedger === params.ledger ? ownCostUsd : ownCostUsd + childLedger.spentUsd;
         params.ledger.spentUsd += totalCostUsd;
+        const effectiveStopReason = treeBudgetStopped ? "budget_usd" : outcome.stopReason;
         const text = outcome.finalText ?? "";
         let parsedJson: unknown;
         let hasParsedJson = false;
@@ -358,10 +445,11 @@ function makeSubagentDispatcher(params: {
           text,
           ...(hasParsedJson ? { json: parsedJson } : {}),
           status: outcome.status,
-          stopReason: outcome.stopReason,
+          stopReason: effectiveStopReason,
           costUsd: totalCostUsd,
         };
       } finally {
+        opts.signal.removeEventListener("abort", onParentAbort);
         await childSession.close();
       }
     } finally {
