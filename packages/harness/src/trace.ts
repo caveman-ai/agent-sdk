@@ -342,14 +342,14 @@ export class Recorder {
    * run's usage and cost_usd (so the USD and token budgets see it) and `side_requests[kind]`; `usage.requests`, the request
    * timings and the cache monitor stay the agent loop's. Emits a `side_request` event.
    */
-  sideRequest(kind: string, message: AssistantMessage, latencyMs: number): void {
+  sideRequest(kind: string, message: AssistantMessage, latencyMs: number, sideModel?: Model<Api>): void {
     const usage = message.usage;
     this.usage.input_tokens += usage.input;
     this.usage.cached_input_tokens += usage.cacheRead;
     this.usage.cache_write_tokens += usage.cacheWrite;
     this.usage.output_tokens += usage.output;
     this.usage.reasoning_tokens += usage.reasoning ?? 0;
-    const cost = costOf(this.model, usage, this.prices);
+    const cost = costOf(sideModel ?? this.model, usage, this.prices);
     this.costUsd = cost === undefined || this.costUsd === null ? null : this.costUsd + cost;
     const side = (this.side[kind] ??= {
       requests: 0, input_tokens: 0, cached_input_tokens: 0, cache_write_tokens: 0, output_tokens: 0, reasoning_tokens: 0, cost_usd: 0, latency_ms: 0,

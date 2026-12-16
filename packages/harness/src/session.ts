@@ -25,7 +25,7 @@ import {
   runAgentLoop, runAgentLoopContinue, type AgentEvent, type AgentLoopConfig, type AgentMessage, type AgentTool, type StreamFn, type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import {
-  createInitialSystemMessage, isRetryableAssistantError, toToolDeclaration, type Api, type AssistantMessage, type ImageContent, type Model, type TextContent,
+  createInitialSystemMessage, isRetryableAssistantError, toToolDeclaration, type Api, type AssistantMessage, type ImageContent, type Model, type TextContent, type Usage,
 } from "@earendil-works/pi-ai";
 import type { ExecEnv } from "./env/types.ts";
 import { createGateHook, type GateConfig, type GateDecision, type GateRequest } from "./gate.ts";
@@ -34,7 +34,7 @@ import { LeverState } from "./levers.ts";
 import { shellSettingsOf, type Loadout } from "./loadout.ts";
 import type { McpToolHandle } from "./mcp.ts";
 import { costOf, thinkingLevelFor, type Effort } from "./models.ts";
-import { Policy } from "./policy.ts";
+import { mergeBudgets, Policy, type Budgets } from "./policy.ts";
 import { buildTools, envBlock, retryDelayMs, systemPromptOf } from "./run.ts";
 import type { NestedCall, NestedHooks } from "./tools/hooks.ts";
 import { createPlanningTools, type PlanningHooks, type PlanStep, type PlanUpdateInput, type ProposedPlanInput } from "./tools/planning.ts";
@@ -108,6 +108,8 @@ export interface TurnOptions {
   developerContext?: string;
   /** Interaction mode for this turn: "plan" instructs the model to research and propose a plan without editing files. */
   interactionMode?: "default" | "plan";
+  /** Optional per-turn budget caps (`usd`, `tokens`, `wall_s`, `requests`); the tighter of these and the loadout's apply. */
+  budgets?: Budgets;
 }
 
 export interface CompactionOptions {
@@ -165,6 +167,7 @@ export interface HarnessSessionOptions {
 }
 
 const ZERO: TurnUsage = { requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, costUsd: 0 };
+const COST_PROBE_USAGE: Usage = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 
 const SUMMARY_INSTRUCTION = [
   "Your context is nearly full, so this conversation is about to be replaced by a summary that you write now.",
@@ -249,22 +252,43 @@ function isSummaryMessage(message: AgentMessage): boolean {
 }
 
 /**
- * Splits a non-system history into an older prefix to summarize and up to `keepRecentTurns`
- * trailing user turns kept verbatim so recent tool results and reasoning stay intact.
- * Returns an empty preserved tail if keeping it would leave nothing to summarize.
+ * Ordered candidate split points (`messages.slice(0, splitAt)` to summarize, `messages.slice(splitAt)`
+ * preserved verbatim) from most-preserved to least-preserved:
+ * 1. Turn boundaries keeping `keepRecentTurns` down to 1 trailing non-summary user turn (always folding
+ *    at least one non-summary message into the summary when a leading summary already exists).
+ * 2. Safe intra-turn boundaries right before `assistant` messages inside the final turn so `toolCall`
+ *    messages are never separated from their `toolResult` messages when an active turn is oversized.
+ * 3. Full-history fallback (`messages.length`, empty preserved tail).
  */
-function splitPreservedTail(messages: readonly AgentMessage[], keepRecentTurns: number): { toSummarize: AgentMessage[]; preserved: AgentMessage[] } {
+function compactionSplitCandidates(messages: readonly AgentMessage[], keepRecentTurns: number): number[] {
   const keep = Math.max(0, Math.floor(keepRecentTurns));
-  if (keep === 0) return { toSummarize: [...messages], preserved: [] };
+  if (keep === 0 || messages.length === 0) return [messages.length];
+  const hasLeadingSummary = isSummaryMessage(messages[0]!);
+  const minSummarizeEnd = hasLeadingSummary ? 2 : 1;
   const userStarts: number[] = [];
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
     if (msg.role === "user" && !isSummaryMessage(msg)) userStarts.push(i);
   }
-  if (userStarts.length <= keep) return { toSummarize: [...messages], preserved: [] };
-  const splitAt = userStarts[userStarts.length - keep]!;
-  if (splitAt <= 0) return { toSummarize: [...messages], preserved: [] };
-  return { toSummarize: messages.slice(0, splitAt), preserved: messages.slice(splitAt) };
+  const candidates: number[] = [];
+  const seen = new Set<number>();
+  const add = (index: number) => {
+    if (index < minSummarizeEnd || index > messages.length || seen.has(index)) return;
+    seen.add(index);
+    candidates.push(index);
+  };
+  const maxKeep = Math.min(keep, userStarts.length);
+  for (let k = maxKeep; k >= 1; k--) {
+    add(userStarts[userStarts.length - k]!);
+  }
+  const lastUserStart = userStarts.at(-1);
+  if (lastUserStart !== undefined) {
+    for (let i = lastUserStart + 1; i < messages.length; i++) {
+      if (messages[i]!.role === "assistant") add(i);
+    }
+  }
+  if (!seen.has(messages.length)) candidates.push(messages.length);
+  return candidates;
 }
 
 export class HarnessSession {
@@ -463,9 +487,13 @@ export class HarnessSession {
       }),
     });
     try {
+      const budgets = mergeBudgets(loadout.policy.budgets, options.budgets ?? {});
+      if (budgets.usd !== undefined && costOf(model, COST_PROBE_USAGE, loadout.prices) === undefined) {
+        throw new Error(`budget: a USD budget needs a price for ${model.provider}/${model.id}; add it to the loadout's prices`);
+      }
       const text = typeof content === "string" ? content : content.filter((part): part is TextContent => part.type === "text").map((part) => part.text).join("\n\n");
-      levers = new LeverState({ loadout, budgets: {}, recorder, env: this.env, model, thinking, task: text, signal: abort.signal, images: model.input.includes("image") });
-      policy = new Policy(loadout, {}, recorder, abort, levers.active ? levers : undefined);
+      levers = new LeverState({ loadout, budgets, recorder, env: this.env, model, thinking, task: text, signal: abort.signal, images: model.input.includes("image") });
+      policy = new Policy(loadout, budgets, recorder, abort, levers.active ? levers : undefined);
       const orientation = first ? await levers.start() : undefined;
       const lead = first && loadout.context.env === "user" ? envBlock(this.env) : undefined;
       const parts: (TextContent | ImageContent)[] = typeof content === "string" ? [{ type: "text", text: content }] : [...content];
@@ -503,7 +531,7 @@ export class HarnessSession {
         toolExecution: loadout.policy.tool_execution,
         convertToLlm: (messages) => messages.filter((message) =>
           message.role === "system" || message.role === "user" || message.role === "assistant" || message.role === "toolResult"),
-        transformContext: (messages, signal) => this.#inLoop(messages, signal ?? abort.signal, streamFn, config, recorder, emit),
+        transformContext: (messages, signal) => this.#inLoop(messages, signal ?? abort.signal, streamFn, config, recorder, emit, policy!),
         prepareRequest: (request) => {
           const next = levers!.requestLevel();
           recorder.requestStart(request.context.messages.length, next?.level, next?.reason);
@@ -539,7 +567,7 @@ export class HarnessSession {
         emit({ type: "pi", event });
       };
       // Before the turn: a conversation already past the line is compacted now, so the new message goes after the summary.
-      if (!first) await this.#compactHistory(abort.signal, streamFn, config, recorder, emit);
+      if (!first) await this.#compactHistory(abort.signal, streamFn, config, recorder, emit, policy);
       const context = () => ({ messages: this.#withSystem(this.#history), tools: this.#tools });
       const added = await runAgentLoop([prompt], context(), config, onEvent, abort.signal, streamFn);
       this.#commit(added);
@@ -547,7 +575,7 @@ export class HarnessSession {
       for (let streak = 0; ;) {
         const failed = this.#history.at(-1);
         if (failed?.role !== "assistant" || failed.stopReason !== "error" || !isRetryableAssistantError(failed)) break;
-        if (streak >= attempts || policy.stopReason !== undefined || abort.signal.aborted) break;
+        if (streak >= attempts || policy.stopReason !== undefined || abort.signal.aborted || policy.budgetExceeded()) break;
         streak++;
         retries++;
         const delayMs = retryDelayMs(loadout.policy.retry, streak, failed.errorMessage);
@@ -635,13 +663,67 @@ export class HarnessSession {
     return (last === undefined ? 0 : tokensOf(last.usage)) + estimateMessageTokens(messages.slice(lastIndex + 1), estimator);
   }
 
-  #overLine(messages: AgentMessage[]): boolean {
+  #compactionBounds(): { limit: number; reserve: number } {
     const triggerShare = this.#options.compaction?.triggerShare ?? this.#options.compactAt ?? 0.8;
     const maxTokens = this.#options.compaction?.maxTokens ?? this.#options.compactMaxTokens;
     const limit = compactionThreshold(this.#model, triggerShare, maxTokens);
-    if (!(limit > 0) || !messages.some((message) => message.role === "assistant")) return false;
     const reserve = Math.min(this.#model.maxTokens || 32_000, 32_000);
+    return { limit, reserve };
+  }
+
+  #overLine(messages: AgentMessage[]): boolean {
+    const { limit, reserve } = this.#compactionBounds();
+    if (!(limit > 0) || !messages.some((message) => message.role === "assistant")) return false;
     return this.#sizeOf(messages) + reserve >= limit;
+  }
+
+  #selectCompactionSplit(
+    nonSystem: readonly AgentMessage[],
+    head: readonly AgentMessage[],
+    limit: number,
+    reserve: number,
+  ): { toSummarize: AgentMessage[]; preserved: AgentMessage[] } {
+    const keepRecentTurns = this.#options.compaction?.keepRecentTurns ?? 0;
+    const candidates = compactionSplitCandidates(nonSystem, keepRecentTurns);
+    const estimator = this.#options.compaction?.estimator ?? "bytes4";
+    const targetBudget = limit - reserve;
+    const headTokens = estimateMessageTokens(head, estimator);
+    const summaryMargin = Math.min(1000, Math.max(0, Math.floor(targetBudget * 0.15)));
+    for (const splitAt of candidates) {
+      if (splitAt === nonSystem.length) return { toSummarize: [...nonSystem], preserved: [] };
+      const preserved = nonSystem.slice(splitAt);
+      if (headTokens + summaryMargin + estimateMessageTokens(preserved, estimator) < targetBudget) {
+        return { toSummarize: nonSystem.slice(0, splitAt), preserved };
+      }
+    }
+    return { toSummarize: [...nonSystem], preserved: [] };
+  }
+
+  async #compactNonSystem(
+    nonSystem: readonly AgentMessage[],
+    head: readonly AgentMessage[],
+    signal: AbortSignal,
+    streamFn: StreamFn,
+    config: AgentLoopConfig,
+    recorder: Recorder,
+    emit: (event: SessionEvent) => void,
+    policy: Policy,
+  ): Promise<{ summary: AgentMessage; preserved: AgentMessage[] } | undefined> {
+    const { limit, reserve } = this.#compactionBounds();
+    const { toSummarize, preserved } = this.#selectCompactionSplit(nonSystem, head, limit, reserve);
+    const summary = await this.#summarize([...head, ...toSummarize], signal, streamFn, config, recorder, emit);
+    if (summary === undefined) return undefined;
+    if (preserved.length > 0) {
+      const estimator = this.#options.compaction?.estimator ?? "bytes4";
+      const actualSize = estimateMessageTokens([...head, summary, ...preserved], estimator);
+      if (actualSize + reserve >= limit && !policy.budgetExceeded()) {
+        const fullSummary = await this.#summarize([...head, ...nonSystem], signal, streamFn, config, recorder, emit);
+        if (fullSummary !== undefined) {
+          return { summary: fullSummary, preserved: [] };
+        }
+      }
+    }
+    return { summary, preserved };
   }
 
   /**
@@ -676,35 +758,37 @@ export class HarnessSession {
   }
 
   /** Between turns: a conversation past the line becomes its summary (plus optional preserved tail) before the next message. */
-  async #compactHistory(signal: AbortSignal, streamFn: StreamFn, config: AgentLoopConfig, recorder: Recorder, emit: (event: SessionEvent) => void): Promise<void> {
+  async #compactHistory(
+    signal: AbortSignal, streamFn: StreamFn, config: AgentLoopConfig, recorder: Recorder, emit: (event: SessionEvent) => void, policy: Policy,
+  ): Promise<void> {
+    if (policy.budgetExceeded()) return;
     const context = this.#withSystem(this.#history);
     if (!this.#overLine(context)) return;
-    const { toSummarize, preserved } = splitPreservedTail(this.#history, this.#options.compaction?.keepRecentTurns ?? 0);
-    const summary = await this.#summarize(this.#withSystem(toSummarize), signal, streamFn, config, recorder, emit);
-    if (summary !== undefined) {
-      this.#markPreCompaction(preserved);
-      this.#history = [summary, ...preserved];
+    const head = this.#system === undefined ? [] : [this.#system];
+    const compacted = await this.#compactNonSystem(this.#history, head, signal, streamFn, config, recorder, emit, policy);
+    if (compacted !== undefined) {
+      this.#markPreCompaction(compacted.preserved);
+      this.#history = [compacted.summary, ...compacted.preserved];
     }
   }
 
   /**
    * transformContext: the context each request of the loop is sent with. Once compacted, it is the summary plus what
-   * came after it; past the line, the context so far becomes a summary now (preserving any configured recent tail).
+   * came after it; past the line, the context so far becomes a summary now (preserving any configured recent tail that fits).
    */
   async #inLoop(
-    messages: AgentMessage[], signal: AbortSignal, streamFn: StreamFn, config: AgentLoopConfig, recorder: Recorder, emit: (event: SessionEvent) => void,
+    messages: AgentMessage[], signal: AbortSignal, streamFn: StreamFn, config: AgentLoopConfig, recorder: Recorder, emit: (event: SessionEvent) => void, policy: Policy,
   ): Promise<AgentMessage[]> {
     const pending = this.#pendingCompaction;
     const head = this.#system === undefined ? [] : [this.#system];
     const current = pending === undefined ? messages : [...head, pending.summary, ...messages.slice(pending.upTo)];
-    if (!this.#overLine(current)) return current;
-    const { toSummarize, preserved } = splitPreservedTail(current.slice(head.length), this.#options.compaction?.keepRecentTurns ?? 0);
-    const summary = await this.#summarize([...head, ...toSummarize], signal, streamFn, config, recorder, emit);
-    if (summary === undefined) return current;
-    this.#markPreCompaction(preserved);
+    if (policy.budgetExceeded() || !this.#overLine(current)) return current;
+    const compacted = await this.#compactNonSystem(current.slice(head.length), head, signal, streamFn, config, recorder, emit, policy);
+    if (compacted === undefined) return current;
+    this.#markPreCompaction(compacted.preserved);
     // The loop keeps sending its full context; from now on its first (messages.length - preserved.length) entries are this summary.
-    this.#pendingCompaction = { upTo: messages.length - preserved.length, summary };
-    return [...head, summary, ...preserved];
+    this.#pendingCompaction = { upTo: messages.length - compacted.preserved.length, summary: compacted.summary };
+    return [...head, compacted.summary, ...compacted.preserved];
   }
 }
 

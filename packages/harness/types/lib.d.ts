@@ -455,6 +455,12 @@ export interface TurnOutcome {
   finalText: string;
   usage: TurnUsage;
 }
+export interface Budgets {
+  usd?: number;
+  tokens?: number;
+  wall_s?: number;
+  requests?: number;
+}
 export interface TurnOptions {
   signal?: AbortSignal;
   onEvent?: (event: SessionEvent) => void;
@@ -462,6 +468,7 @@ export interface TurnOptions {
   systemContext?: string;
   developerContext?: string;
   interactionMode?: "default" | "plan";
+  budgets?: Budgets;
 }
 export type TokenEstimate = "bytes4" | "dense";
 export declare function estimateTokens(text: string, mode?: TokenEstimate): number;
@@ -487,6 +494,7 @@ export interface ProgramSubagentResult {
   text: string;
   json?: unknown;
   status: "finished" | "stopped" | "error";
+  stopReason?: string;
   costUsd?: number;
 }
 export type ProgramSubagent = (

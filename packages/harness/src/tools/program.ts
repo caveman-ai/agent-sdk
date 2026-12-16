@@ -75,6 +75,7 @@ export interface ProgramSubagentResult {
   text: string;
   json?: unknown;
   status: "finished" | "stopped" | "error";
+  stopReason?: string;
   costUsd?: number;
 }
 
@@ -106,17 +107,38 @@ export const DEFAULT_PROGRAM_LIMITS: Readonly<ProgramLimits> = Object.freeze({
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** A counting semaphore: at most `limit` holders; the rest wait in order. */
+/** A counting semaphore: at most `limit` holders; the rest wait in order and abort immediately if cancelled. */
 class Gate {
   #free: number;
   readonly #queue: (() => void)[] = [];
   constructor(limit: number) {
     this.#free = limit;
   }
-  async run<T>(work: () => Promise<T>): Promise<T> {
-    if (this.#free > 0) this.#free--;
-    else await new Promise<void>((resolve) => this.#queue.push(resolve));
+  async run<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("aborted");
+    }
+    if (this.#free > 0) {
+      this.#free--;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          const index = this.#queue.indexOf(wake);
+          if (index !== -1) this.#queue.splice(index, 1);
+          reject(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
+        };
+        this.#queue.push(wake);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
     try {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("aborted");
+      }
       return await work();
     } finally {
       const next = this.#queue.shift();
@@ -211,7 +233,7 @@ export function programDescription(
   }
   if (extras?.subagent === true) {
     lines.push(
-      "subagent(target, task, {model?, maxCostUsd?, maxTurns?, json?}) -> {sessionId?, text, json?, status, costUsd}.",
+      "subagent(target, task, {model?, maxCostUsd?, maxTurns?, json?}) -> {sessionId?, text, json?, status, stopReason?, costUsd}.",
       "Use Promise.all over subagent(...) to delegate parallel tasks, reduce their outputs in code, and print only the summary.",
     );
   }
@@ -292,8 +314,8 @@ function handsPrelude(names: readonly string[]): string {
   return `const hands = Object.freeze({${entries.join(",")}});\n`;
 }
 
-/** Program globals a host's hooks see (and may refuse): the ones that touch the sandbox or spawn subagents. */
-const HOOKED_GLOBALS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "subagent"]);
+/** Program globals a host's hooks see (and may refuse): the ones that touch the sandbox, call side models, or spawn subagents. */
+const HOOKED_GLOBALS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "ask", "subagent"]);
 
 export function programTool(
   env: ExecEnv, mcp: readonly McpToolHandle[], limits: ProgramLimits, description?: string, store?: ScriptStore, ask?: ProgramAsk, nested?: NestedHooks, extras?: ProgramExtras,
@@ -334,7 +356,10 @@ export function programTool(
       // Every call the program made, in order, and how it ended: a program that fails or stops says which calls
       // finished, failed or never finished, since a call can change something before the program stops.
       const log: CallState[] = [];
-      const counted = <T>(name: string, work: () => Promise<T>): Promise<T> => {
+      const counted = <T>(name: string, work: () => Promise<T>, callSignal?: AbortSignal): Promise<T> => {
+        if (callSignal?.aborted) {
+          return Promise.reject(callSignal.reason instanceof Error ? callSignal.reason : new Error(`${name}: aborted`));
+        }
         calls++;
         if (calls > limits.max_calls) {
           stopped ??= `the program reached its ${limits.max_calls} tool-call budget`;
@@ -343,25 +368,34 @@ export function programTool(
         const entry: CallState = { name, state: "queued" };
         log.push(entry);
         return gate.run(async () => {
+          if (callSignal?.aborted) {
+            throw callSignal.reason instanceof Error ? callSignal.reason : new Error(`${name}: aborted`);
+          }
           entry.state = "running";
           const value = await work();
+          if (callSignal?.aborted) {
+            throw callSignal.reason instanceof Error ? callSignal.reason : new Error(`${name}: aborted`);
+          }
           entry.state = "done";
           return value;
-        }).catch((error: unknown) => {
-          entry.state = "failed";
+        }, callSignal).catch((error: unknown) => {
+          if (!callSignal?.aborted) entry.state = "failed";
           throw error instanceof Error ? error : new Error(`${name}: ${String(error)}`);
         });
       };
-      const runEnvVerb = (targetEnv: ExecEnv, callName: string, verb: string, raw: unknown): Promise<unknown> => {
+      const runEnvVerb = (targetEnv: ExecEnv, callName: string, verb: string, raw: unknown, callSignal?: AbortSignal): Promise<unknown> => {
         const args = isRecord(raw) ? raw : {};
         switch (verb) {
           case "bash": {
             if (typeof args.command !== "string" || args.command.trim() === "") throw new Error(`${callName}: \`command\` must be a non-empty string`);
             const seconds = typeof args.timeout_s === "number" && args.timeout_s > 0 ? Math.min(args.timeout_s, 3600) : limits.bash_timeout_s;
             return counted(callName, async () => {
-              const run = await targetEnv.exec(args.command as string, { timeoutMs: seconds * 1000 });
+              const run = await targetEnv.exec(args.command as string, {
+                timeoutMs: seconds * 1000,
+                ...(callSignal === undefined ? {} : { signal: callSignal }),
+              });
               return { output: run.output, exit_code: run.exitCode, ...(run.timedOut === true ? { timed_out: true } : {}) };
-            });
+            }, callSignal);
           }
           case "read": {
             if (typeof args.path !== "string") throw new Error(`${callName}: \`path\` must be a string`);
@@ -370,7 +404,7 @@ export function programTool(
               const offset = typeof args.offset === "number" && args.offset > 1 ? Math.floor(args.offset) : 1;
               const limit = typeof args.limit === "number" && args.limit > 0 ? Math.floor(args.limit) : undefined;
               return offset === 1 && limit === undefined ? text : text.split("\n").slice(offset - 1, limit === undefined ? undefined : offset - 1 + limit).join("\n");
-            });
+            }, callSignal);
           }
           case "write": {
             if (typeof args.path !== "string" || typeof args.content !== "string") throw new Error(`${callName}: \`path\` and \`content\` must be strings`);
@@ -378,7 +412,7 @@ export function programTool(
               await targetEnv.writeFile(args.path as string, args.content as string);
               mutated = true;
               return { bytes: Buffer.byteLength(args.content as string, "utf8") };
-            });
+            }, callSignal);
           }
           case "edit": {
             if (typeof args.path !== "string" || typeof args.old_string !== "string" || typeof args.new_string !== "string") {
@@ -390,17 +424,17 @@ export function programTool(
               await targetEnv.writeFile(args.path as string, applied.text);
               mutated = true;
               return { replaced: applied.replaced };
-            });
+            }, callSignal);
           }
           default:
             throw new Error(`${callName}: unknown hand verb ${JSON.stringify(verb)}`);
         }
       };
       const sandboxGlobals: CodemodeTool[] = [
-        { name: "bash", execute: (raw) => runEnvVerb(env, "bash", "bash", raw) },
-        { name: "read", execute: (raw) => runEnvVerb(env, "read", "read", raw) },
-        { name: "write", execute: (raw) => runEnvVerb(env, "write", "write", raw) },
-        { name: "edit", execute: (raw) => runEnvVerb(env, "edit", "edit", raw) },
+        { name: "bash", execute: (raw, { signal: callSignal }) => runEnvVerb(env, "bash", "bash", raw, callSignal) },
+        { name: "read", execute: (raw, { signal: callSignal }) => runEnvVerb(env, "read", "read", raw, callSignal) },
+        { name: "write", execute: (raw, { signal: callSignal }) => runEnvVerb(env, "write", "write", raw, callSignal) },
+        { name: "edit", execute: (raw, { signal: callSignal }) => runEnvVerb(env, "edit", "edit", raw, callSignal) },
         { name: "print", spread: true, execute(raw) {
           const values = Array.isArray(raw) ? raw : [raw];
           output.push(`${values.map(show).join(" ")}\n`);
@@ -436,7 +470,7 @@ export function programTool(
             } catch {
               throw new Error(`ask: the answer is not JSON: ${text.slice(0, 200)}`);
             }
-          });
+          }, callSignal);
         } } as CodemodeTool]),
         ...(subagentFn === undefined ? [] : [{ name: "subagent", spread: true, async execute(raw: unknown, { signal: callSignal }: { signal: AbortSignal }) {
           const [target, task, opts] = Array.isArray(raw) ? raw : [raw];
@@ -452,7 +486,7 @@ export function programTool(
             ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
             ...(maxTurns === undefined ? {} : { maxTurns }),
             ...(json ? { json: true } : {}),
-          }));
+          }), callSignal);
         } } as CodemodeTool]),
         ...(handNames.length === 0 ? [] : [{ name: "__caveman_hand_call", spread: true, async execute(raw: unknown, { signal: callSignal }: { signal: AbortSignal }) {
           const [handName, verb, args] = Array.isArray(raw) ? raw : [];
@@ -460,13 +494,13 @@ export function programTool(
           const handEnv = handMap.get(handName);
           if (handEnv === undefined) throw new Error(`hands: unknown hand ${JSON.stringify(handName)}`);
           const qualified = `hands.${handName}.${verb}`;
-          if (nested === undefined) return runEnvVerb(handEnv, qualified, verb, args);
+          if (nested === undefined) return runEnvVerb(handEnv, qualified, verb, args, callSignal);
           const call = { id: `${id}.h${++handCallSequence}`, parentId: id, name: qualified, args };
           const refused = await nested.before?.(call, callSignal);
           if (refused !== undefined) throw new Error(refused);
           nested.start?.(call);
           try {
-            const value = await runEnvVerb(handEnv, qualified, verb, args);
+            const value = await runEnvVerb(handEnv, qualified, verb, args, callSignal);
             nested.end?.(call, { result: value, isError: false });
             return value;
           } catch (error) {
@@ -489,10 +523,11 @@ export function programTool(
           const { text, isError } = await handle.call(isRecord(raw) ? raw : {}, callSignal);
           if (isError) throw new Error(`${handle.qualified}: ${text}`);
           return parsed(text);
-        }),
+        }, callSignal),
       }));
       const abort = new AbortController();
-      const onAbort = () => abort.abort();
+      const onAbort = () => abort.abort(signal?.reason);
+      if (signal?.aborted === true) abort.abort(signal.reason);
       signal?.addEventListener("abort", onAbort, { once: true });
       const byName = new Map(mcp.map((handle) => [handle.qualified, { server: handle.server, tool: handle.name }]));
       // With no sandbox the env is the host itself: bash, read, write and edit do not exist; subagent still stays hooked.

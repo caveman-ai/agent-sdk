@@ -7,6 +7,7 @@ import {
   HarnessSession,
   LocalEnv,
   resolveHarnessModel,
+  type Budgets,
   type CompactionOptions,
   type ExecEnv,
   type GateConfig,
@@ -108,7 +109,11 @@ export interface InProcessRunOptions {
   readonly programAsk?: ProgramAsk;
   /** Named child agents callable from Code Mode via `subagent(target, task, opts)`. */
   readonly subagents?: Readonly<Record<string, AgentDefinition>>;
-  /** Shared USD budget cap enforced atomically across concurrent child subagent calls. */
+  /**
+   * Shared USD budget cap enforced across child subagent calls. Each call reserves its
+   * `maxCostUsd` (or the remaining shared budget when omitted) before dispatch and runs with
+   * a USD turn budget; pass `maxCostUsd` on concurrent calls to partition the shared cap.
+   */
   readonly subagentBudgetUsd?: number;
   /** Maximum recursive subagent nesting depth (default 2). */
   readonly subagentMaxDepth?: number;
@@ -122,6 +127,88 @@ interface SubagentLedger {
   reservedUsd: number;
   readonly maxBudgetUsd: number | undefined;
   readonly maxDepth: number;
+}
+
+function hasKnownModelPrice(model: HarnessModel): boolean {
+  return (model.cost?.input ?? 0) > 0 || (model.cost?.output ?? 0) > 0;
+}
+
+function mergeChildGate(
+  surfaceRules: readonly GateRule[],
+  childGate: GateConfig | undefined,
+  parentGate: GateConfig | undefined,
+): GateConfig | undefined {
+  if (surfaceRules.length === 0 && childGate === undefined && parentGate === undefined) return undefined;
+  const rules: GateRule[] = [
+    ...surfaceRules,
+    ...(childGate?.rules ?? []),
+    ...(parentGate?.rules ?? []),
+  ];
+  const provider = childGate?.provider ?? parentGate?.provider;
+  const requireAll = Boolean(childGate?.requireAll) || Boolean(parentGate?.requireAll);
+  const defaultRisk = childGate?.defaultRisk ?? parentGate?.defaultRisk;
+  const timeoutMs =
+    childGate?.timeoutMs !== undefined && parentGate?.timeoutMs !== undefined
+      ? Math.min(childGate.timeoutMs, parentGate.timeoutMs)
+      : (childGate?.timeoutMs ?? parentGate?.timeoutMs);
+  const onRequest =
+    childGate?.onRequest !== undefined && parentGate?.onRequest !== undefined
+      ? (req: Parameters<NonNullable<GateConfig["onRequest"]>>[0]) => {
+          childGate.onRequest!(req);
+          parentGate.onRequest!(req);
+        }
+      : (childGate?.onRequest ?? parentGate?.onRequest);
+  const onDecision =
+    childGate?.onDecision !== undefined && parentGate?.onDecision !== undefined
+      ? (
+          req: Parameters<NonNullable<GateConfig["onDecision"]>>[0],
+          dec: Parameters<NonNullable<GateConfig["onDecision"]>>[1],
+        ) => {
+          childGate.onDecision!(req, dec);
+          parentGate.onDecision!(req, dec);
+        }
+      : (childGate?.onDecision ?? parentGate?.onDecision);
+  return {
+    ...(parentGate ?? {}),
+    ...(childGate ?? {}),
+    ...(provider === undefined ? {} : { provider }),
+    ...(defaultRisk === undefined ? {} : { defaultRisk }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(onRequest === undefined ? {} : { onRequest }),
+    ...(onDecision === undefined ? {} : { onDecision }),
+    rules,
+    requireAll,
+  };
+}
+
+export function resolveSubagentModel(params: {
+  readonly requestedModel: string | undefined;
+  readonly defaultModel: HarnessModel;
+  readonly defaultStream: HarnessStreamFn;
+  readonly resolveByName: boolean;
+  readonly apiKey?: string;
+  readonly baseUrl?: string;
+}): { readonly model: HarnessModel; readonly stream: HarnessStreamFn } {
+  const { requestedModel, defaultModel, defaultStream, resolveByName, apiKey, baseUrl } = params;
+  if (requestedModel === undefined) return { model: defaultModel, stream: defaultStream };
+  const defaultSpec = `${defaultModel.provider}/${defaultModel.id}`;
+  if (requestedModel === defaultSpec || requestedModel === defaultModel.id) {
+    return { model: defaultModel, stream: defaultStream };
+  }
+  if (!resolveByName) {
+    throw new CavemanError(
+      "unsupported_model_override",
+      `subagent model override ${JSON.stringify(requestedModel)} requires a string model spec without a custom stream function`,
+    );
+  }
+  const slash = requestedModel.indexOf("/");
+  const requestedProvider = slash > 0 ? requestedModel.slice(0, slash) : "";
+  const sameProvider = requestedProvider === defaultModel.provider;
+  const reuseParentAuth = sameProvider || baseUrl !== undefined;
+  return resolveHarnessModel(requestedModel, {
+    ...(reuseParentAuth && apiKey !== undefined ? { apiKey } : {}),
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+  });
 }
 
 function makeSubagentDispatcher(params: {
@@ -145,39 +232,73 @@ function makeSubagentDispatcher(params: {
     if (params.depth >= params.ledger.maxDepth) {
       throw new CavemanError("max_depth_exceeded", `subagent depth limit (${params.ledger.maxDepth}) reached while invoking ${JSON.stringify(target)}`);
     }
-    const reserve = opts.maxCostUsd ?? 0;
-    if (params.ledger.maxBudgetUsd !== undefined && params.ledger.spentUsd + params.ledger.reservedUsd + reserve > params.ledger.maxBudgetUsd) {
-      throw new CavemanError(
-        "budget_exceeded",
-        `subagent budget exceeded: spent=$${params.ledger.spentUsd.toFixed(4)} reserved=$${params.ledger.reservedUsd.toFixed(4)} requested=$${reserve.toFixed(4)} max=$${params.ledger.maxBudgetUsd.toFixed(4)}`,
-      );
+    let reserve = 0;
+    let childMaxUsd: number | undefined;
+    if (params.ledger.maxBudgetUsd !== undefined) {
+      const remaining = params.ledger.maxBudgetUsd - (params.ledger.spentUsd + params.ledger.reservedUsd);
+      if (opts.maxCostUsd === undefined) {
+        if (remaining <= 0) {
+          const hint = params.ledger.reservedUsd > 0 ? "; pass maxCostUsd to partition subagentBudgetUsd across concurrent calls" : "";
+          throw new CavemanError(
+            "budget_exceeded",
+            `subagent budget exceeded: spent=$${params.ledger.spentUsd.toFixed(4)} reserved=$${params.ledger.reservedUsd.toFixed(4)} max=$${params.ledger.maxBudgetUsd.toFixed(4)}${hint}`,
+          );
+        }
+        reserve = remaining;
+        childMaxUsd = remaining;
+      } else {
+        if (opts.maxCostUsd > remaining) {
+          throw new CavemanError(
+            "budget_exceeded",
+            `subagent budget exceeded: spent=$${params.ledger.spentUsd.toFixed(4)} reserved=$${params.ledger.reservedUsd.toFixed(4)} requested=$${opts.maxCostUsd.toFixed(4)} max=$${params.ledger.maxBudgetUsd.toFixed(4)}`,
+          );
+        }
+        reserve = opts.maxCostUsd;
+        childMaxUsd = opts.maxCostUsd;
+      }
+    } else if (opts.maxCostUsd !== undefined) {
+      reserve = opts.maxCostUsd;
+      childMaxUsd = opts.maxCostUsd;
     }
     params.ledger.reservedUsd += reserve;
     const childEnv = new LocalEnv({ cwd: params.cwd });
     const childSessionId = randomUUID();
     try {
-      let childModel = params.defaultModel;
-      let childStream = params.defaultStream;
-      if (opts.model !== undefined && params.resolveByName) {
-        const resolved = resolveHarnessModel(opts.model, {
-          ...(params.apiKey === undefined ? {} : { apiKey: params.apiKey }),
-          ...(params.baseUrl === undefined ? {} : { baseUrl: params.baseUrl }),
-        });
-        childModel = resolved.model;
-        childStream = resolved.stream;
+      const resolvedChild = resolveSubagentModel({
+        requestedModel: opts.model,
+        defaultModel: params.defaultModel,
+        defaultStream: params.defaultStream,
+        resolveByName: params.resolveByName,
+        ...(params.apiKey === undefined ? {} : { apiKey: params.apiKey }),
+        ...(params.baseUrl === undefined ? {} : { baseUrl: params.baseUrl }),
+      });
+      const childModel = resolvedChild.model;
+      const childStream = resolvedChild.stream;
+      if (childMaxUsd !== undefined && !hasKnownModelPrice(childModel)) {
+        throw new CavemanError(
+          "unpriced_model",
+          `subagent USD cap requires a known price for ${childModel.provider}/${childModel.id}`,
+        );
       }
       const childPresets = appLoadouts();
       const childLoadout = childDef.computer && childDef.computer !== "none" ? appLoadoutFor(childModel) : childPresets.general;
       const childSurface = inProcessSurface(childDef);
-      const childGate: GateConfig | undefined =
-        childSurface.gateRules.length > 0 || params.gate !== undefined
-          ? {
-              ...(params.gate ?? {}),
-              rules: [...childSurface.gateRules, ...(params.gate?.rules ?? [])],
-            }
-          : undefined;
+      const childGate = mergeChildGate(childSurface.gateRules, childDef.gate, params.gate);
+      const childLedger: SubagentLedger = childMaxUsd === undefined
+        ? params.ledger
+        : {
+            spentUsd: 0,
+            reservedUsd: 0,
+            maxBudgetUsd: childMaxUsd,
+            maxDepth: params.ledger.maxDepth,
+          };
       const childSubagent = childLoadout.tools.program !== undefined
-        ? makeSubagentDispatcher({ ...params, depth: params.depth + 1 })
+        ? makeSubagentDispatcher({
+            ...params,
+            ...(childGate === undefined ? {} : { gate: childGate }),
+            ledger: childLedger,
+            depth: params.depth + 1,
+          })
         : undefined;
       const childSession = new HarnessSession({
         env: childEnv,
@@ -191,25 +312,54 @@ function makeSubagentDispatcher(params: {
         ...(params.compaction === undefined ? {} : { compaction: params.compaction }),
       });
       try {
-        const outcome = await childSession.runTurn(task, { signal: opts.signal });
-        const costUsd = outcome.usage.costUsd ?? 0;
-        params.ledger.spentUsd += costUsd;
+        const childBudgets: Budgets | undefined =
+          childMaxUsd === undefined && opts.maxTurns === undefined
+            ? undefined
+            : {
+                ...(childMaxUsd === undefined ? {} : { usd: childMaxUsd }),
+                ...(opts.maxTurns === undefined ? {} : { requests: opts.maxTurns }),
+              };
+        const outcome = await childSession.runTurn(task, {
+          signal: opts.signal,
+          ...(childBudgets === undefined ? {} : { budgets: childBudgets }),
+        });
+        if (childMaxUsd !== undefined && outcome.usage.costUsd === null) {
+          throw new CavemanError(
+            "unpriced_model",
+            `subagent USD cap requires a known price for ${childModel.provider}/${childModel.id}`,
+          );
+        }
+        const ownCostUsd = outcome.usage.costUsd ?? 0;
+        const totalCostUsd = childLedger === params.ledger ? ownCostUsd : ownCostUsd + childLedger.spentUsd;
+        params.ledger.spentUsd += totalCostUsd;
         const text = outcome.finalText ?? "";
         let parsedJson: unknown;
+        let hasParsedJson = false;
         if (opts.json === true) {
           const body = text.trim().replace(/^```(?:json)?\s*/u, "").replace(/\s*```$/u, "");
-          try {
-            parsedJson = JSON.parse(body);
-          } catch {
-            throw new CavemanError("invalid_subagent_json", `subagent ${JSON.stringify(target)} did not return valid JSON: ${text.slice(0, 200)}`);
+          if (outcome.status === "finished") {
+            try {
+              parsedJson = JSON.parse(body);
+              hasParsedJson = true;
+            } catch {
+              throw new CavemanError("invalid_subagent_json", `subagent ${JSON.stringify(target)} did not return valid JSON: ${text.slice(0, 200)}`);
+            }
+          } else if (body !== "") {
+            try {
+              parsedJson = JSON.parse(body);
+              hasParsedJson = true;
+            } catch {
+              /* child stopped before producing JSON; return status and stopReason intact */
+            }
           }
         }
         return {
           sessionId: childSessionId,
           text,
-          ...(opts.json === true ? { json: parsedJson } : {}),
+          ...(hasParsedJson ? { json: parsedJson } : {}),
           status: outcome.status,
-          costUsd,
+          stopReason: outcome.stopReason,
+          costUsd: totalCostUsd,
         };
       } finally {
         await childSession.close();
@@ -267,7 +417,9 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
           : options.loadout === "general"
             ? presets.general
             : options.agent.computer && options.agent.computer !== "none"
-              ? appLoadoutFor(model)
+              ? hasCodeExtensions
+                ? presets.claude
+                : appLoadoutFor(model)
               : hasCodeExtensions
                 ? presets.code
                 : presets.general;
@@ -325,19 +477,25 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
         })
       : undefined;
 
-  const session = new HarnessSession({
-    env,
-    loadout,
-    model,
-    stream,
-    instructions: surface.instructions,
-    tools: surface.tools,
-    ...(gate === undefined ? {} : { gate }),
-    ...(options.hands === undefined ? {} : { hands: options.hands }),
-    ...(options.programAsk === undefined ? {} : { programAsk: options.programAsk }),
-    ...(subagentFn === undefined ? {} : { subagent: subagentFn }),
-    ...(options.compaction === undefined ? {} : { compaction: options.compaction }),
-  });
+  let session: HarnessSession;
+  try {
+    session = new HarnessSession({
+      env,
+      loadout,
+      model,
+      stream,
+      instructions: surface.instructions,
+      tools: surface.tools,
+      ...(gate === undefined ? {} : { gate }),
+      ...(options.hands === undefined ? {} : { hands: options.hands }),
+      ...(options.programAsk === undefined ? {} : { programAsk: options.programAsk }),
+      ...(subagentFn === undefined ? {} : { subagent: subagentFn }),
+      ...(options.compaction === undefined ? {} : { compaction: options.compaction }),
+    });
+  } catch (error) {
+    await env.close();
+    throw error;
+  }
 
   emit("session.status", { status: "running", stop_reason: null, model: model.id });
   emit("user.message", { text: options.task, origin: "sdk" });
