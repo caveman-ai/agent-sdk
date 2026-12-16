@@ -534,6 +534,12 @@ const DEFAULT_NETWORK_GRADER_TIMEOUT_MS = 10_000;
 /** Webhook and judge replies are small JSON envelopes; stop a hostile body after 1 MiB. */
 const NETWORK_GRADER_MAX_RESPONSE_BYTES = 1024 * 1024;
 
+// A status-only verdict leaves the body unread. Release the stream without
+// letting transport cleanup delay or replace that verdict.
+function discardResponseBody(resp: Response): void {
+  void resp.body?.cancel().catch(() => undefined);
+}
+
 // readBoundedJson is the SDK's bounded runtime-policy reader for grader replies.
 // A reply with no readable body stream cannot be bounded, so it fails closed.
 async function readBoundedJson(resp: Response): Promise<unknown> {
@@ -598,9 +604,13 @@ async function gradeCustomWebhook(url: string, value: unknown, deps: GradeDeps):
         signal,
       });
       if (isRedirect(resp.status)) {
+        discardResponseBody(resp);
         return { failure: `webhook redirect refused (${resp.status}); the SSRF guard only saw the url you supplied` };
       }
-      if (resp.ok === false) return { failure: `webhook returned non-2xx (${resp.status ?? "error"})` };
+      if (resp.ok === false) {
+        discardResponseBody(resp);
+        return { failure: `webhook returned non-2xx (${resp.status ?? "error"})` };
+      }
       return { responseBody: await readBoundedJson(resp) };
     });
     if (outcome.failure !== undefined) return fail(outcome.failure);
@@ -758,9 +768,11 @@ async function callJudge(call: JudgeRequest, deps: GradeDeps): Promise<JudgeOutc
         signal,
       });
       if (isRedirect(resp.status)) {
+        discardResponseBody(resp);
         return { failure: `${call.type}: judge redirect refused (${resp.status}); the SSRF guard only saw the gateway url you supplied` };
       }
       if (call.rejectNonOk && resp.ok === false) {
+        discardResponseBody(resp);
         return { failure: `${call.type}: judge returned non-2xx (${resp.status ?? "error"})` };
       }
       return { responseBody: await readBoundedJson(resp) };
