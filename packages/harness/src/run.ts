@@ -28,7 +28,7 @@ import { placeboFor } from "./prompts.ts";
 import { requirementsBlock } from "./requirements.ts";
 import { FinishSnapshot, type SnapshotMode } from "./snapshot.ts";
 import { compactTools } from "./tools/compact.ts";
-import { ASK_SYSTEM, type ProgramAsk } from "./tools/program.ts";
+import { ASK_SYSTEM, type ProgramAsk, type ProgramExtras } from "./tools/program.ts";
 import { execSurface } from "./tools/exec/surface.ts";
 import { Recorder, type RunResult } from "./trace.ts";
 import { Transcript } from "./transcript.ts";
@@ -204,7 +204,7 @@ function sideClient(loadout: Loadout, side: ResolvedModel, effort: Effort | unde
  * program tool (compact) or the exec cells (exec, as Codex's deferred `mcp__` nested tools) when it is "program" or "both".
  */
 export function buildTools(
-  loadout: Loadout, env: ExecEnv, images: boolean, mcp: readonly McpToolHandle[] = [], scripts?: ScriptStore, ask?: ProgramAsk, nested?: NestedHooks,
+  loadout: Loadout, env: ExecEnv, images: boolean, mcp: readonly McpToolHandle[] = [], scripts?: ScriptStore, ask?: ProgramAsk, nested?: NestedHooks, extras?: ProgramExtras,
 ): { tools: AgentTool<any>[]; dispose(): Promise<void> } {
   const exposure = loadout.mcp?.exposure ?? "direct";
   const inProgram = exposure === "program" || exposure === "both" ? mcp : [];
@@ -214,7 +214,15 @@ export function buildTools(
   }
   if (loadout.surface === "compact") {
     return {
-      tools: [...compactTools({ env, loadout, images, mcp: inProgram, ...(scripts === undefined ? {} : { scripts }), ...(ask === undefined ? {} : { ask }), ...(nested === undefined ? {} : { nested }) }), ...direct],
+      tools: [...compactTools({
+        env, loadout, images, mcp: inProgram,
+        ...(scripts === undefined ? {} : { scripts }),
+        ...(ask === undefined ? {} : { ask }),
+        ...(nested === undefined ? {} : { nested }),
+        ...(extras?.hands === undefined ? {} : { hands: extras.hands }),
+        ...(extras?.subagent === undefined ? {} : { subagent: extras.subagent }),
+        ...(extras?.enableAsk === true ? { enableAsk: true } : {}),
+      }), ...direct],
       dispose: async () => {},
     };
   }
