@@ -455,6 +455,12 @@ export interface TurnOutcome {
   finalText: string;
   usage: TurnUsage;
 }
+export interface Budgets {
+  usd?: number;
+  tokens?: number;
+  wall_s?: number;
+  requests?: number;
+}
 export interface TurnOptions {
   signal?: AbortSignal;
   onEvent?: (event: SessionEvent) => void;
@@ -462,13 +468,63 @@ export interface TurnOptions {
   systemContext?: string;
   developerContext?: string;
   interactionMode?: "default" | "plan";
+  budgets?: Budgets;
 }
+export type TokenEstimate = "bytes4" | "dense";
+export declare function estimateTokens(text: string, mode?: TokenEstimate): number;
+
+export interface ProgramAskOptions {
+  json: boolean;
+  maxTokens: number;
+  signal: AbortSignal;
+  model?: string;
+  maxCostUsd?: number;
+}
+export type ProgramAsk = (prompt: string, options: ProgramAskOptions) => Promise<string>;
+
+export interface ProgramSubagentOptions {
+  model?: string;
+  maxCostUsd?: number;
+  maxTurns?: number;
+  json?: boolean;
+  signal: AbortSignal;
+}
+export interface ProgramSubagentResult {
+  sessionId?: string;
+  text: string;
+  json?: unknown;
+  status: "finished" | "stopped" | "error";
+  stopReason?: string;
+  costUsd?: number;
+}
+export type ProgramSubagent = (
+  target: string,
+  task: string,
+  options: ProgramSubagentOptions,
+) => Promise<ProgramSubagentResult>;
+
+export interface ProgramExtras {
+  hands?: Readonly<Record<string, ExecEnv>>;
+  subagent?: ProgramSubagent;
+  enableAsk?: boolean;
+}
+
+export interface CompactionOptions {
+  triggerShare?: number;
+  maxTokens?: number;
+  keepRecentTurns?: number;
+  estimator?: TokenEstimate;
+}
+
 export interface HarnessSessionOptions {
   model: HarnessModel;
   stream: HarnessStreamFn;
   effort?: Effort | undefined;
   loadout: Loadout;
   env: ExecEnv;
+  hands?: Readonly<Record<string, ExecEnv>>;
+  programAsk?: ProgramAsk;
+  subagent?: ProgramSubagent;
   mcp?: readonly McpToolHandle[];
   tools?: HarnessTool[];
   instructions?: string;
@@ -480,6 +536,7 @@ export interface HarnessSessionOptions {
   fetch?: typeof fetch;
   compactAt?: number;
   compactMaxTokens?: number;
+  compaction?: CompactionOptions;
 }
 export declare class HarnessSession {
   constructor(options: HarnessSessionOptions);

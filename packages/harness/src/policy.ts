@@ -135,11 +135,12 @@ export class Policy {
   finishTurn = async (turn: AgentTurnContext): Promise<AgentTurnDecision | undefined> => {
     const message = turn.message;
     if (message.stopReason === "error" || message.stopReason === "aborted") return undefined; // Pi exits on these itself
-    this.checkBudgets();
-    if (this.stopReason !== undefined) return { action: "end" };
-    this.levers?.onTurnEnd(turn);
     const toolCalls = message.content.filter((part) => part.type === "toolCall").length;
     const text = message.content.filter((part) => part.type === "text").map((part) => part.text).join("").trim();
+    const naturallyDone = toolCalls === 0 && text !== "" && message.stopReason === "stop" && this.levers === undefined && this.snapshot === undefined;
+    this.checkBudgets({ allowExactRequests: naturallyDone });
+    if (this.stopReason !== undefined) return { action: "end" };
+    this.levers?.onTurnEnd(turn);
     if (message.stopReason === "length") {
       this.emptyTurns = 0;
       if (this.lengthContinuations >= this.loadout.policy.length_continuations) {
@@ -189,10 +190,13 @@ export class Policy {
     return this.stopReason !== undefined;
   }
 
-  private checkBudgets(): void {
+  private checkBudgets(options?: { allowExactRequests?: boolean }): void {
     const { usage } = this.recorder;
     const budgets = this.budgets;
-    if (budgets.requests !== undefined && usage.requests >= budgets.requests) {
+    if (
+      budgets.requests !== undefined &&
+      (options?.allowExactRequests === true ? usage.requests > budgets.requests : usage.requests >= budgets.requests)
+    ) {
       this.stop("budget_requests", { requests: usage.requests, max: budgets.requests });
       return;
     }
