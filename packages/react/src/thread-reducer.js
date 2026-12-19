@@ -17,6 +17,8 @@ export const THREAD_INITIAL_STATE = Object.freeze({
   messages: [],
   streamingText: "",
   streamingThinking: "",
+  streamingToolArgs: {},
+  uiBlocks: [],
   workGroups: [],
   pendingApproval: null,
   pendingQuestions: null,
@@ -121,6 +123,7 @@ export function reduceThreadEvent(prev, event) {
         phase: "working",
         streamingText: "",
         streamingThinking: "",
+        streamingToolArgs: {},
         error: null,
         queue,
       };
@@ -132,6 +135,7 @@ export function reduceThreadEvent(prev, event) {
         status: "idle",
         streamingText: "",
         streamingThinking: "",
+        streamingToolArgs: {},
         pendingApproval: null,
         pendingQuestions: null,
         usage: data.usage ?? base.usage,
@@ -186,6 +190,44 @@ export function reduceThreadEvent(prev, event) {
       };
     }
 
+    case "agent.ui.block.delta":
+    case "agent.ui.block": {
+      const id = String(data.id ?? "");
+      if (!id || typeof data.component !== "string") return base;
+      const nextBlock = {
+        id,
+        component: data.component,
+        props: data.props && typeof data.props === "object" ? data.props : {},
+        streaming: event.type === "agent.ui.block.delta" ? data.streaming !== false : false,
+        fallback_markdown: String(data.fallback_markdown ?? ""),
+        ...(data.turn_id ? { turnId: data.turn_id } : {}),
+      };
+      const idx = base.uiBlocks.findIndex((b) => b.id === id);
+      const uiBlocks =
+        idx >= 0
+          ? base.uiBlocks.map((b, i) => (i === idx ? nextBlock : b))
+          : [...base.uiBlocks, nextBlock];
+      return { ...base, uiBlocks };
+    }
+
+    case "agent.tool_use.delta": {
+      const id = String(data.id ?? "");
+      const delta = String(data.delta ?? "");
+      if (!id || !delta) return base;
+      const prevEntry = base.streamingToolArgs[id];
+      return {
+        ...base,
+        streamingToolArgs: {
+          ...base.streamingToolArgs,
+          [id]: {
+            id,
+            name: typeof data.name === "string" && data.name ? data.name : prevEntry?.name ?? "tool",
+            rawArgs: (prevEntry?.rawArgs ?? "") + delta,
+          },
+        },
+      };
+    }
+
     case "agent.tool_use": {
       const id = String(data.id ?? "");
       if (!id) return base;
@@ -204,7 +246,13 @@ export function reduceThreadEvent(prev, event) {
         existing >= 0
           ? base.workGroups.map((w, idx) => (idx === existing ? { ...w, ...entry } : w))
           : [...base.workGroups, entry];
-      return { ...base, workGroups };
+      let streamingToolArgs = base.streamingToolArgs;
+      if (Object.prototype.hasOwnProperty.call(streamingToolArgs, id)) {
+        const rest = { ...streamingToolArgs };
+        delete rest[id];
+        streamingToolArgs = rest;
+      }
+      return { ...base, workGroups, streamingToolArgs };
     }
 
     case "agent.tool_output.delta": {
