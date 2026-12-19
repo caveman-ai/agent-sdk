@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { fauxStep, resolveModel } from "../src/models.ts";
 
 test("the bundled library runs a turn with a tool call on a reasoning model at high effort", async () => {
-  const lib = await import("../dist/lib.mjs") as typeof import("../src/lib.ts");
+  const lib = await import("../dist/lib.mjs");
   const resolved = resolveModel("faux/bundle", {}, [
     () => fauxStep({ toolCalls: [{ name: "bash", arguments: { command: "echo bundled" } }] }),
     () => fauxStep({ text: "done" }),
@@ -33,7 +33,7 @@ test("the bundled library runs a turn with a tool call on a reasoning model at h
 });
 
 test("the bundled library: app-general runs a turn on a host tool alone, and LocalEnv knows Windows", async () => {
-  const lib = await import("../dist/lib.mjs") as typeof import("../src/lib.ts");
+  const lib = await import("../dist/lib.mjs");
   assert.equal(lib.APP_GENERAL_LOADOUT.name, "app-general");
   const { general } = lib.appLoadouts();
   const looked: unknown[] = [];

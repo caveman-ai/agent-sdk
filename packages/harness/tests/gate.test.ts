@@ -154,3 +154,32 @@ test("createCloudGateProvider enforces HTTPS on remote URLs and polls real loopb
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });
+
+test("cloud gate decisions preserve supplied metadata and omit absent optional fields", async () => {
+  const request: GateRequest = {
+    gateId: "gate-1", tool: "example", action: "example", summary: "Example",
+    risk: "low", input: {}, callId: "call-1", idempotencyKey: "once",
+  };
+  const responses = [
+    { status: "denied" },
+    { id: "gate-2", status: "pending" },
+    { status: "approved", decision_reason: "", reason: "fallback", decided_by: "reviewer" },
+  ];
+  const calls: RequestInit[] = [];
+  const provider = createCloudGateProvider({
+    baseUrl: "https://example.invalid", apiKey: "fixture", pollIntervalMs: 1,
+    fetch: async (_url, init) => {
+      calls.push(init ?? {});
+      return Response.json(responses.shift());
+    },
+  });
+  assert.deepEqual(await provider.requestApproval(request), { gateId: "gate-1", status: "denied" });
+  assert.equal(Object.hasOwn(calls[0]!, "signal"), false);
+  const { signal } = new AbortController();
+  assert.deepEqual(await provider.requestApproval({ ...request, idempotencyKey: "twice" }, signal), {
+    gateId: "gate-2", status: "approved", reason: "", decidedBy: "reviewer",
+  });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1]?.signal, signal);
+  assert.equal(calls[2]?.signal, signal);
+});

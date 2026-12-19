@@ -78,6 +78,28 @@ export interface CloudGateProviderOptions {
   readonly extraHeaders?: Readonly<Record<string, string>>;
 }
 
+interface CloudGateResponse {
+  id?: string;
+  gate_id?: string;
+  status?: string;
+  reason?: string;
+  decision_reason?: string;
+  decided_by?: string;
+  decided_at?: string;
+}
+
+function terminalDecision(response: CloudGateResponse, gateId: string): GateDecision | undefined {
+  if (!response.status || !VALID_TERMINAL_STATUSES.has(response.status)) return;
+  const reason = response.decision_reason ?? response.reason;
+  return {
+    gateId,
+    status: response.status as GateTerminalStatus,
+    ...(reason === undefined ? {} : { reason }),
+    ...(response.decided_by === undefined ? {} : { decidedBy: response.decided_by }),
+    ...(response.decided_at === undefined ? {} : { decidedAt: response.decided_at }),
+  };
+}
+
 const VALID_TERMINAL_STATUSES = new Set<string>(["approved", "denied", "expired", "cancelled"]);
 const MAX_RETRY_AFTER_S = 60;
 const DEFAULT_GATE_TIMEOUT_MS = 300_000;
@@ -298,7 +320,7 @@ export function createCloudGateProvider(options: CloudGateProviderOptions): Gate
       const createRes = await fetchFn(`${baseUrl}/api/v1/code/gates`, {
         method: "POST",
         redirect: "error",
-        signal,
+        ...(signal === undefined ? {} : { signal }),
         headers: {
           ...authHeaders(),
           "Content-Type": "application/json",
@@ -317,25 +339,10 @@ export function createCloudGateProvider(options: CloudGateProviderOptions): Gate
         const body = await createRes.text().catch(() => "");
         throw new Error(`POST /api/v1/code/gates failed (${createRes.status}): ${body.slice(0, 240)}`);
       }
-      const created = (await createRes.json()) as {
-        id?: string;
-        gate_id?: string;
-        status?: string;
-        reason?: string;
-        decision_reason?: string;
-        decided_by?: string;
-        decided_at?: string;
-      };
+      const created = (await createRes.json()) as CloudGateResponse;
       const serverGateId = created.id ?? created.gate_id ?? request.gateId;
-      if (created.status && VALID_TERMINAL_STATUSES.has(created.status)) {
-        return {
-          gateId: serverGateId,
-          status: created.status as GateTerminalStatus,
-          reason: created.decision_reason ?? created.reason,
-          decidedBy: created.decided_by,
-          decidedAt: created.decided_at,
-        };
-      }
+      const immediate = terminalDecision(created, serverGateId);
+      if (immediate) return immediate;
 
       while (true) {
         if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
@@ -343,7 +350,7 @@ export function createCloudGateProvider(options: CloudGateProviderOptions): Gate
         const pollRes = await fetchFn(`${baseUrl}/api/v1/code/gates/${encodeURIComponent(serverGateId)}`, {
           method: "GET",
           redirect: "error",
-          signal,
+          ...(signal === undefined ? {} : { signal }),
           headers: authHeaders(),
         });
         if (pollRes.status === 429 || pollRes.status >= 500) {
@@ -358,23 +365,9 @@ export function createCloudGateProvider(options: CloudGateProviderOptions): Gate
           const body = await pollRes.text().catch(() => "");
           throw new Error(`GET /api/v1/code/gates/${serverGateId} failed (${pollRes.status}): ${body.slice(0, 240)}`);
         }
-        const current = (await pollRes.json()) as {
-          id?: string;
-          status?: string;
-          reason?: string;
-          decision_reason?: string;
-          decided_by?: string;
-          decided_at?: string;
-        };
-        if (current.status && VALID_TERMINAL_STATUSES.has(current.status)) {
-          return {
-            gateId: current.id ?? serverGateId,
-            status: current.status as GateTerminalStatus,
-            reason: current.decision_reason ?? current.reason,
-            decidedBy: current.decided_by,
-            decidedAt: current.decided_at,
-          };
-        }
+        const current = (await pollRes.json()) as CloudGateResponse;
+        const decision = terminalDecision(current, current.id ?? serverGateId);
+        if (decision) return decision;
       }
     },
   };
