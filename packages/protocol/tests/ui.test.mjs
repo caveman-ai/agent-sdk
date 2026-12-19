@@ -109,7 +109,23 @@ test("extractStreamingUiBlocks handles open streaming fences and closed fences",
 
   const closedBlocks = extractStreamingUiBlocks(finishedMarkdown, { streaming: false, idPrefix: "msg2" });
   assert.equal(closedBlocks.length, 1);
-  assert.equal(closedBlocks[0].id, "chk-1");
+  // Caller-supplied positional ID stays stable even when payload carries an `id` field.
+  assert.equal(closedBlocks[0].id, "msg2:5");
   assert.equal(closedBlocks[0].streaming, false);
   assert.match(closedBlocks[0].fallback_markdown, /- \[x\] Build/);
+
+  // Closed blocks with malformed/incomplete JSON are rejected instead of repaired as final data.
+  assert.equal(
+    parseStreamingUiBlock('{"component":"chart","series":[{"label":"p50","value":1e+', { id: "c1", streaming: false }),
+    null,
+  );
+  // Escaped backslash before `u` is preserved during partial string repair.
+  const escaped = repairPartialJson('{"component":"callout","body":"C:\\\\u');
+  assert.equal(escaped.body, "C:\\u");
+  // Blank comparison column headers preserve alignment and null/blank chart values are omitted, not 0.
+  const chart = parseStreamingUiBlock(
+    '{"component":"chart","series":[{"label":"a","value":null},{"label":"b","value":""},{"label":"c","value":5}]}',
+    { id: "c2", streaming: false },
+  );
+  assert.deepEqual(chart.props.series, [{ label: "c", value: 5 }]);
 });

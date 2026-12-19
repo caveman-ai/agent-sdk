@@ -276,19 +276,28 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
               emitDelta("agent.tool_use.delta", { id, ...(name === undefined ? {} : { name }), delta: ame.delta });
             }
           } else if (pe.type === "message_end" && pe.message?.role === "assistant") {
+            const msgStop = pe.message.stopReason;
+            if (msgStop === "error" || msgStop === "aborted") {
+              return;
+            }
             const content = Array.isArray(pe.message.content) ? pe.message.content : [];
+            const joinedParts: string[] = [];
             for (const [index, block] of content.entries()) {
               const itemId = `m${messageOrdinal}:c${index}`;
               if (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") {
                 emit("agent.thinking", { item_id: itemId, text: block.thinking });
-              } else if (block?.type === "text" && typeof block.text === "string" && block.text.trim() !== "") {
-                lastEmittedMessageText = block.text;
-                emit("agent.message", { item_id: itemId, text: block.text });
-                for (const uiBlock of extractStreamingUiBlocks(block.text, { streaming: false, idPrefix: itemId })) {
-                  emit("agent.ui.block", uiBlock);
+              } else if (block?.type === "text" && typeof block.text === "string") {
+                joinedParts.push(block.text);
+                if (block.text.trim() !== "") {
+                  emit("agent.message", { item_id: itemId, text: block.text });
+                  for (const uiBlock of extractStreamingUiBlocks(block.text, { streaming: false, idPrefix: itemId })) {
+                    emit("agent.ui.block", uiBlock);
+                  }
                 }
               }
             }
+            const joined = joinedParts.join("");
+            if (joined.trim() !== "") lastEmittedMessageText = joined;
           } else if (pe.type === "tool_execution_start") {
             const id = String(pe.toolCallId ?? "");
             toolOutputLengths.set(id, 0);

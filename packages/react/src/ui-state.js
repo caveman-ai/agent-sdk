@@ -9,7 +9,7 @@
  * block tree ensures incoming chunks or block regroupings never reset user inputs.
  */
 
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useRef, useSyncExternalStore } from "react";
 
 const DEFAULT_MAX_SCOPES = 64;
 
@@ -17,23 +17,11 @@ const DEFAULT_MAX_SCOPES = 64;
 export function createPreservedStateStore({ maxScopes = DEFAULT_MAX_SCOPES } = {}) {
   const scopes = new Map();
   const listeners = new Map();
+  const scopeSubscriberCounts = new Map();
 
-  function scopeMap(scopeKey, create) {
-    let map = scopes.get(scopeKey);
-    if (!map && create) {
-      map = new Map();
-      scopes.set(scopeKey, map);
-      while (scopes.size > maxScopes) {
-        const oldest = scopes.keys().next().value;
-        if (oldest === scopeKey) break;
-        scopes.delete(oldest);
-      }
-    } else if (map) {
-      // Touch for LRU ordering.
-      scopes.delete(scopeKey);
-      scopes.set(scopeKey, map);
-    }
-    return map;
+  function touchScope(scopeKey, map) {
+    scopes.delete(scopeKey);
+    scopes.set(scopeKey, map);
   }
 
   function listenerKey(scopeKey, blockId) {
@@ -46,10 +34,45 @@ export function createPreservedStateStore({ maxScopes = DEFAULT_MAX_SCOPES } = {
     for (const fn of subs) fn();
   }
 
+  function evictOldest(keepScopeKey) {
+    // Prefer evicting an unsubscribed (inactive) scope first.
+    let candidate;
+    for (const key of scopes.keys()) {
+      if (key === keepScopeKey) continue;
+      if ((scopeSubscriberCounts.get(key) ?? 0) === 0) {
+        candidate = key;
+        break;
+      }
+      if (candidate === undefined) candidate = key;
+    }
+    if (candidate === undefined) return false;
+    const map = scopes.get(candidate);
+    const keys = map ? [...map.keys()] : [];
+    scopes.delete(candidate);
+    for (const blockId of keys) emit(candidate, blockId);
+    return true;
+  }
+
+  function scopeMap(scopeKey, create) {
+    let map = scopes.get(scopeKey);
+    if (!map && create) {
+      map = new Map();
+      scopes.set(scopeKey, map);
+      while (scopes.size > maxScopes) {
+        if (!evictOldest(scopeKey)) break;
+      }
+    } else if (map) {
+      touchScope(scopeKey, map);
+    }
+    return map;
+  }
+
   return {
     get(scopeKey, blockId, fallback) {
       const map = scopes.get(scopeKey);
-      if (!map || !map.has(blockId)) return fallback;
+      if (!map) return fallback;
+      touchScope(scopeKey, map);
+      if (!map.has(blockId)) return fallback;
       return map.get(blockId);
     },
     set(scopeKey, blockId, nextOrUpdater, fallback) {
@@ -69,6 +92,8 @@ export function createPreservedStateStore({ maxScopes = DEFAULT_MAX_SCOPES } = {
       for (const blockId of keys) emit(scopeKey, blockId);
     },
     subscribe(scopeKey, blockId, listener) {
+      const existing = scopes.get(scopeKey);
+      if (existing) touchScope(scopeKey, existing);
       const key = listenerKey(scopeKey, blockId);
       let subs = listeners.get(key);
       if (!subs) {
@@ -76,9 +101,13 @@ export function createPreservedStateStore({ maxScopes = DEFAULT_MAX_SCOPES } = {
         listeners.set(key, subs);
       }
       subs.add(listener);
+      scopeSubscriberCounts.set(scopeKey, (scopeSubscriberCounts.get(scopeKey) ?? 0) + 1);
       return () => {
         subs.delete(listener);
         if (subs.size === 0) listeners.delete(key);
+        const nextCount = (scopeSubscriberCounts.get(scopeKey) ?? 1) - 1;
+        if (nextCount <= 0) scopeSubscriberCounts.delete(scopeKey);
+        else scopeSubscriberCounts.set(scopeKey, nextCount);
       };
     },
     size() {
@@ -94,18 +123,28 @@ const defaultStore = createPreservedStateStore();
  * markdown reparses, and block remounts under a stable `(scopeKey, blockId)` identity.
  */
 export function usePreservedBlockState(scopeKey, blockId, initialState, store = defaultStore) {
+  // Keep fallback referentially stable per `(store, scopeKey, blockId)` so inline
+  // object/array literals never retrigger `useSyncExternalStore` loops.
+  const fallbackRef = useRef({ store, scopeKey, blockId, value: initialState });
+  if (
+    fallbackRef.current.store !== store ||
+    fallbackRef.current.scopeKey !== scopeKey ||
+    fallbackRef.current.blockId !== blockId
+  ) {
+    fallbackRef.current = { store, scopeKey, blockId, value: initialState };
+  }
   const subscribe = useCallback(
     (listener) => store.subscribe(scopeKey, blockId, listener),
     [store, scopeKey, blockId],
   );
   const getSnapshot = useCallback(
-    () => store.get(scopeKey, blockId, initialState),
-    [store, scopeKey, blockId, initialState],
+    () => store.get(scopeKey, blockId, fallbackRef.current.value),
+    [store, scopeKey, blockId],
   );
-  const value = useSyncExternalStore(subscribe, getSnapshot, () => initialState);
+  const value = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const setValue = useCallback(
-    (next) => store.set(scopeKey, blockId, next, initialState),
-    [store, scopeKey, blockId, initialState],
+    (next) => store.set(scopeKey, blockId, next, fallbackRef.current.value),
+    [store, scopeKey, blockId],
   );
   return [value, setValue];
 }

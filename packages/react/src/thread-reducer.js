@@ -130,12 +130,16 @@ export function reduceThreadEvent(prev, event) {
     }
 
     case "turn.terminal": {
+      const uiBlocks = base.uiBlocks.some((b) => b.streaming)
+        ? base.uiBlocks.map((b) => (b.streaming ? { ...b, streaming: false } : b))
+        : base.uiBlocks;
       const next = {
         ...base,
         status: "idle",
         streamingText: "",
         streamingThinking: "",
         streamingToolArgs: {},
+        uiBlocks,
         pendingApproval: null,
         pendingQuestions: null,
         usage: data.usage ?? base.usage,
@@ -182,9 +186,19 @@ export function reduceThreadEvent(prev, event) {
         createdAt: event.created_at,
         turnId: data.turn_id,
       };
+      const uiBlocks = base.uiBlocks.some(
+        (b) => b.streaming && (data.turn_id === undefined || b.turnId === data.turn_id),
+      )
+        ? base.uiBlocks.map((b) =>
+            b.streaming && (data.turn_id === undefined || b.turnId === data.turn_id)
+              ? { ...b, streaming: false }
+              : b,
+          )
+        : base.uiBlocks;
       return {
         ...base,
         messages: [...base.messages, nextMsg],
+        uiBlocks,
         streamingText: "",
         streamingThinking: "",
       };
@@ -194,15 +208,18 @@ export function reduceThreadEvent(prev, event) {
     case "agent.ui.block": {
       const id = String(data.id ?? "");
       if (!id || typeof data.component !== "string") return base;
+      const turnId = data.turn_id;
       const nextBlock = {
         id,
         component: data.component,
         props: data.props && typeof data.props === "object" ? data.props : {},
         streaming: event.type === "agent.ui.block.delta" ? data.streaming !== false : false,
         fallback_markdown: String(data.fallback_markdown ?? ""),
-        ...(data.turn_id ? { turnId: data.turn_id } : {}),
+        ...(turnId ? { turnId } : {}),
       };
-      const idx = base.uiBlocks.findIndex((b) => b.id === id);
+      const idx = base.uiBlocks.findIndex(
+        (b) => b.id === id && (b.turnId ?? "") === (turnId ?? ""),
+      );
       const uiBlocks =
         idx >= 0
           ? base.uiBlocks.map((b, i) => (i === idx ? nextBlock : b))
@@ -439,11 +456,15 @@ export function prependThreadHistory(current, page) {
   const prependedMessages = olderState.messages.filter((m) => !existingMsgIds.has(m.id));
   const existingWorkIds = new Set(current.workGroups.map((w) => w.id));
   const prependedWork = olderState.workGroups.filter((w) => !existingWorkIds.has(w.id));
+  const uiBlockKey = (b) => `${b.turnId ?? ""}\0${b.id}`;
+  const existingUiKeys = new Set(current.uiBlocks.map(uiBlockKey));
+  const prependedUiBlocks = olderState.uiBlocks.filter((b) => !existingUiKeys.has(uiBlockKey(b)));
   return {
     ...current,
     seenSeqs: mergedSeen,
     messages: [...prependedMessages, ...current.messages],
     workGroups: [...prependedWork, ...current.workGroups],
+    uiBlocks: [...prependedUiBlocks, ...current.uiBlocks],
     hasMoreBefore: Boolean(page.hasMoreBefore),
     oldestSeq: page.oldestSeq ?? olderState.oldestSeq ?? current.oldestSeq,
   };

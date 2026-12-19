@@ -183,8 +183,13 @@ export function repairPartialJson(raw: string): unknown | null {
   if (inString) {
     // Remove dangling escape backslash so the implicit closing quote is valid JSON.
     if (escape && out.endsWith("\\")) out = out.slice(0, -1);
-    // Strip incomplete \uXXXX escape at the very tail of the string.
-    out = out.replace(/\\u[0-9a-fA-F]{0,3}$/, "");
+    // Strip incomplete \uXXXX escape at the very tail only when preceded by an odd number of backslashes.
+    const unicodeTail = /\\u[0-9a-fA-F]{0,3}$/.exec(out);
+    if (unicodeTail) {
+      let backslashes = 0;
+      for (let k = unicodeTail.index; k >= 0 && out[k] === "\\"; k--) backslashes++;
+      if (backslashes % 2 === 1) out = out.slice(0, unicodeTail.index);
+    }
     out += '"';
   }
 
@@ -262,9 +267,7 @@ function normalizeProps(component: UiComponentKind, raw: Record<string, unknown>
       return { ...base, items };
     }
     case "comparison": {
-      const columns = Array.isArray(raw.columns)
-        ? raw.columns.map((c) => asString(c) ?? "").filter((c) => c !== "")
-        : [];
+      const columns = Array.isArray(raw.columns) ? raw.columns.map((c) => asString(c) ?? "") : [];
       const rows = Array.isArray(raw.rows)
         ? raw.rows.flatMap((entry): UiComparisonRow[] => {
             if (!entry || typeof entry !== "object") return [];
@@ -291,7 +294,13 @@ function normalizeProps(component: UiComponentKind, raw: Record<string, unknown>
             if (!entry || typeof entry !== "object") return [];
             const rec = entry as Record<string, unknown>;
             const label = asString(rec.label);
-            const num = typeof rec.value === "number" ? rec.value : Number(rec.value);
+            const rawValue = rec.value;
+            const num =
+              typeof rawValue === "number"
+                ? rawValue
+                : typeof rawValue === "string" && rawValue.trim() !== ""
+                  ? Number(rawValue)
+                  : Number.NaN;
             if (!label || !Number.isFinite(num)) return [];
             const tone = asTone(rec.tone);
             return [{ label, value: num, ...(tone === undefined ? {} : { tone }) }];
@@ -477,7 +486,16 @@ export function parseStreamingUiBlock(
   raw: string,
   options: { readonly id: string; readonly streaming: boolean },
 ): UiBlock | null {
-  const parsed = repairPartialJson(raw);
+  let parsed: unknown;
+  if (options.streaming) {
+    parsed = repairPartialJson(raw);
+  } else {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const record = parsed as Record<string, unknown>;
   const componentRaw = record.component ?? record.type;
@@ -488,7 +506,11 @@ export function parseStreamingUiBlock(
       : record;
   const props = normalizeProps(componentRaw, rawProps);
   const stableId =
-    typeof record.id === "string" && record.id.trim() !== "" ? record.id.trim() : options.id;
+    options.id.trim() !== ""
+      ? options.id
+      : typeof record.id === "string" && record.id.trim() !== ""
+        ? record.id.trim()
+        : "ui-block";
   return {
     id: stableId,
     component: componentRaw,

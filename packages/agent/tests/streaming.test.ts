@@ -105,7 +105,8 @@ test("runInProcess emits token-level message, thinking, and incremental UI block
 
   const durableUi = res.events.filter((e) => e.type === "agent.ui.block");
   assert.equal(durableUi.length, 1);
-  assert.equal(durableUi[0]!.data.id, "lat-1");
+  // Positional ID stays immutable across streaming deltas and durable emission.
+  assert.equal(durableUi[0]!.data.id, "m1:c1:3");
   assert.equal(durableUi[0]!.data.streaming, false);
 
   const durableThinking = res.events.filter((e) => e.type === "agent.thinking");
