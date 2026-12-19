@@ -207,11 +207,9 @@ export function repairPartialJson(raw: string): unknown | null {
     // Trailing comma before implicit close.
     repaired = repaired.replace(/,\s*$/, "");
 
-    // Dangling `"key":` with no value yet -> remove `"key":`.
+    // Dangling `"key":` or `"key"` inside an open object -> strip in linear time.
     if (stack.at(-1) === "{") {
-      repaired = repaired.replace(/(?:,\s*)?"(?:\\.|[^"\\])*"\s*:\s*$/, "");
-      // Dangling `"key"` with no colon yet inside an object -> remove it.
-      repaired = repaired.replace(/([{,]\s*)"(?:\\.|[^"\\])*"\s*$/, "$1");
+      repaired = stripTrailingObjectKey(repaired);
       repaired = repaired.replace(/,\s*$/, "");
     }
 
@@ -360,7 +358,35 @@ function normalizeProps(component: UiComponentKind, raw: Record<string, unknown>
   }
 }
 
-const escCell = (text: string) => text.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+/** Strips a trailing dangling `"key":` or `"key"` inside an open object in linear time. */
+function stripTrailingObjectKey(input: string): string {
+  let end = input.length;
+  while (end > 0 && /\s/.test(input[end - 1]!)) end--;
+  if (end > 0 && input[end - 1] === ":") {
+    end--;
+    while (end > 0 && /\s/.test(input[end - 1]!)) end--;
+  }
+  if (end === 0 || input[end - 1] !== '"') return input;
+  let i = end - 2;
+  while (i >= 0) {
+    if (input[i] === '"') {
+      let backslashes = 0;
+      while (i - 1 - backslashes >= 0 && input[i - 1 - backslashes] === "\\") backslashes++;
+      if (backslashes % 2 === 0) break;
+    }
+    i--;
+  }
+  if (i < 0) return input;
+  let before = i;
+  while (before > 0 && /\s/.test(input[before - 1]!)) before--;
+  if (before === 0) return input;
+  const delim = input[before - 1]!;
+  if (delim === ",") return input.slice(0, before - 1);
+  if (delim === "{") return input.slice(0, before);
+  return input;
+}
+
+const escCell = (text: string) => text.replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 
 /** Generates a deterministic pure Markdown fallback for any native UI block. */
 export function uiBlockFallbackMarkdown(
