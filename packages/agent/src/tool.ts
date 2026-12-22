@@ -46,6 +46,9 @@ export interface Tool<I = unknown> {
 
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
+/** `mcp__` names belong to MCP servers' tools. */
+export const isValidToolName = (name: string): boolean => TOOL_NAME.test(name) && !name.startsWith("mcp__");
+
 const isStandard = (schema: unknown): schema is StandardSchema<unknown> =>
   typeof schema === "object" && schema !== null && "~standard" in schema;
 
@@ -68,7 +71,7 @@ export function tool<I>(
   handler: (input: I) => unknown | Promise<unknown>,
   options?: ToolOptions,
 ): Tool<I> {
-  if (!TOOL_NAME.test(name) || name.startsWith("mcp__")) {
+  if (!isValidToolName(name)) {
     throw new CavemanError("tool_name_invalid", `Tool name "${name}" must be letters, digits, _ and - (at most 64), start with a letter, and not start with mcp__.`);
   }
   let inputSchema: JsonSchemaObject;

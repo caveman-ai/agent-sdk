@@ -6,13 +6,13 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { isEphemeralEvent, type InteractionMode, type SessionEvent } from "./types.ts";
+import { CavemanError, isEphemeralEvent, type InteractionMode, type SessionEvent } from "./types.ts";
 
 const SAFE_THREAD_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 export function assertSafeThreadId(threadId: string): void {
   if (!SAFE_THREAD_ID_RE.test(threadId) || threadId === "." || threadId === "..") {
-    throw new Error(`Invalid threadId: ${JSON.stringify(threadId)}`);
+    throw new CavemanError("input_invalid", `Invalid threadId: ${JSON.stringify(threadId)}`);
   }
 }
 

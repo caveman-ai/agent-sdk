@@ -6,15 +6,31 @@
  *  - Coalesced SSE streaming (`GET /threads/:id/events`) with `Last-Event-ID` resume
  *  - Turn messages, steering, queueing, approvals, questions, plans, checkpoints, rollback & fork
  *  - Optional constant-time bearer auth (fail-closed when configured)
+ *  - Optional per-caller ownership: a thread belongs to whoever `authenticate` said started it
+ *  - Wire protocols (`@caveman-ai/agent/protocols`) mounted beside these routes, on the same threads
  */
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { jsonResponse, type AgentProtocol, type ProtocolHost } from "./protocols/protocol.ts";
 import type { ThreadRuntime } from "./thread-runtime.ts";
-import { assertSafeThreadId } from "./thread-store.ts";
+import { assertSafeThreadId, type ThreadRecord } from "./thread-store.ts";
 import { CavemanError, isEphemeralEvent, type InteractionMode } from "./types.ts";
+
+/** Who a request is from. */
+export interface Caller {
+  /** Threads belong to the owner that started them: anyone else's do not exist to this caller. */
+  readonly owner: string;
+}
 
 export interface AgentServerOptions {
   readonly runtime: ThreadRuntime;
+  /** Protocols to serve the agent over, e.g. `[agUi(), aiSdk()]`. None by default. */
+  readonly protocols?: ReadonlyArray<AgentProtocol>;
+  /**
+   * Says who a request is from, or null to refuse it. Set it wherever more than one person reaches the server: a
+   * thread's id comes from the client, so without it any caller can read and continue any thread.
+   */
+  readonly authenticate?: (request: Request) => Caller | null | Promise<Caller | null>;
   /** Optional base path prefix stripped before routing (e.g. `"/api/agent"`). */
   readonly basePath?: string;
   /** Optional non-empty bearer token. When set, every request must send `Authorization: Bearer <token>`. */
@@ -23,7 +39,7 @@ export interface AgentServerOptions {
   readonly coalesceMs?: number;
   /** SSE keepalive comment interval in ms (default `15000`). */
   readonly keepaliveMs?: number;
-  /** Maximum JSON request body size in bytes for `nodeHandler` (default `1048576` = 1 MiB). */
+  /** Maximum JSON request body size in bytes (default 8 MiB: chat clients post their whole conversation). */
   readonly maxBodyBytes?: number;
 }
 
@@ -47,17 +63,19 @@ function stripTrailingSlashes(value: string): string {
   return end === value.length ? value : value.slice(0, end);
 }
 
+const STATUS_OF: Readonly<Record<string, number>> = {
+  input_invalid: 400,
+  thread_not_found: 404,
+  thread_busy: 409,
+  asks_open: 409,
+  ask_not_open: 409,
+  payload_too_large: 413,
+  unsupported: 501,
+};
+
 function errorResponse(err: unknown): Response {
   if (err instanceof CavemanError) {
-    const status =
-      err.code === "thread_not_found"
-        ? 404
-        : err.code === "input_invalid"
-          ? 400
-          : err.code === "unsupported"
-            ? 501
-            : 500;
-    return json({ error: { code: err.code, message: err.message } }, status);
+    return json({ error: { code: err.code, message: err.message } }, STATUS_OF[err.code] ?? 500);
   }
   return json({ error: { code: "internal_error", message: "Internal server error." } }, 500);
 }
@@ -69,20 +87,26 @@ function constantTimeEquals(a: string, b: string): boolean {
   return timingSafeEqual(ab, bb);
 }
 
-function checkAuthHeader(header: string | undefined, authToken: string | undefined): boolean {
+function checkAuth(request: Request, authToken: string | undefined): boolean {
   if (authToken === undefined) return true;
   if (authToken.length === 0) return false;
-  const value = header ?? "";
-  if (!value.startsWith("Bearer ")) return false;
-  return constantTimeEquals(value.slice(7), authToken);
+  const value = request.headers.get("authorization") ?? "";
+  return value.startsWith("Bearer ") && constantTimeEquals(value.slice(7), authToken);
 }
 
-function checkAuth(request: Request, authToken: string | undefined): boolean {
-  return checkAuthHeader(request.headers.get("authorization") ?? undefined, authToken);
+async function readText(request: Request, maxBytes: number): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of (request.body ?? []) as AsyncIterable<Uint8Array>) {
+    size += chunk.byteLength;
+    if (size > maxBytes) throw new CavemanError("payload_too_large", "Request body exceeds limit.");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
-async function readJsonBody(request: Request): Promise<Record<string, any>> {
-  const text = await request.text();
+async function readJsonBody(request: Request, maxBytes: number): Promise<Record<string, any>> {
+  const text = await readText(request, maxBytes);
   if (!text.trim()) return {};
   try {
     const parsed = JSON.parse(text);
@@ -104,22 +128,73 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
   const basePath = stripTrailingSlashes(options.basePath ?? "");
   const coalesceMs = Math.max(0, options.coalesceMs ?? 50);
   const keepaliveMs = Math.max(1000, options.keepaliveMs ?? 15_000);
-  const maxBodyBytes = Math.max(1024, options.maxBodyBytes ?? 1_048_576);
+  const maxBodyBytes = Math.max(1024, options.maxBodyBytes ?? 8 * 1_048_576);
+
+  /** The caller, `undefined` when no one asks who they are, or null when they are refused. */
+  const callerOf = async (request: Request): Promise<Caller | undefined | null> => {
+    if (!checkAuth(request, authToken)) return null;
+    return options.authenticate === undefined ? undefined : await options.authenticate(request);
+  };
+  const ownedBy = (caller: Caller | undefined, thread: ThreadRecord | undefined): boolean =>
+    thread !== undefined && (caller === undefined || thread.metadata?.owner === caller.owner);
+  const notFound = (threadId: string) => new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
+
+  const hostFor = (request: Request, caller: Caller | undefined): ProtocolHost => {
+    const owns = async (threadId: string) => {
+      assertSafeThreadId(threadId);
+      return ownedBy(caller, await runtime.getThread(threadId));
+    };
+    const assertOwned = async (threadId: string) => {
+      if (!(await owns(threadId))) throw notFound(threadId);
+    };
+    return {
+      runtime,
+      owns,
+      assertOwned,
+      json: () => readJsonBody(request, maxBodyBytes),
+      run: async (threadId, input) => {
+        if (!(await owns(threadId))) {
+          // Someone else's thread and one just taken by someone else read the same: not theirs.
+          if (await runtime.getThread(threadId)) throw notFound(threadId);
+          await runtime.createThread({ id: threadId, ...(caller === undefined ? {} : { metadata: { owner: caller.owner } }) });
+          await assertOwned(threadId);
+        }
+        return runtime.run(threadId, input);
+      },
+    };
+  };
+
+  const discovery = new Map((options.protocols ?? []).flatMap((protocol) => Object.entries(protocol.discovery ?? {})));
+
+  const pathOf = (url: URL): string => {
+    const path = basePath && url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) : url.pathname;
+    return stripTrailingSlashes(path) || "/";
+  };
+
+  /** Who a request is from, or its answer when that is known before its body is read: a public document, or a refusal. */
+  const screen = async (request: Request): Promise<Response | Caller | undefined> => {
+    const document = request.method === "GET" ? discovery.get(pathOf(new URL(request.url))) : undefined;
+    if (document !== undefined) return jsonResponse(document, 200, { "cache-control": "public, max-age=300" });
+    const caller = await callerOf(request);
+    return caller === null ? json({ error: { code: "unauthorized", message: "Missing or invalid credentials." } }, 401) : caller;
+  };
 
   const handleFetch = async (request: Request): Promise<Response> => {
-    if (!checkAuth(request, authToken)) {
-      return json({ error: { code: "unauthorized", message: "Missing or invalid bearer token." } }, 401);
-    }
+    const screened = await screen(request);
+    return screened instanceof Response ? screened : handleFor(request, screened);
+  };
 
+  const handleFor = async (request: Request, caller: Caller | undefined): Promise<Response> => {
     const url = new URL(request.url);
-    let pathname = url.pathname;
-    if (basePath && pathname.startsWith(basePath)) {
-      pathname = pathname.slice(basePath.length) || "/";
-    }
-    pathname = stripTrailingSlashes(pathname) || "/";
+    const pathname = pathOf(url);
     const method = request.method.toUpperCase();
 
     try {
+      for (const protocol of options.protocols ?? []) {
+        const answer = await protocol.handle({ request, path: pathname, host: hostFor(request, caller) });
+        if (answer !== undefined) return answer;
+      }
+
       // GET /capabilities
       if (method === "GET" && pathname === "/capabilities") {
         return json({
@@ -131,13 +206,13 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
 
       // GET /threads
       if (method === "GET" && pathname === "/threads") {
-        const threads = await runtime.listThreads();
+        const threads = (await runtime.listThreads()).filter((thread) => ownedBy(caller, thread));
         return json({ threads });
       }
 
       // POST /threads
       if (method === "POST" && pathname === "/threads") {
-        const body = await readJsonBody(request);
+        const body = await readJsonBody(request, maxBodyBytes);
         const thread = await runtime.createThread({
           ...(typeof body.id === "string" ? { id: body.id } : {}),
           ...(typeof body.title === "string" ? { title: body.title } : {}),
@@ -145,8 +220,11 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
           ...(body.interactionMode === "plan" || body.interactionMode === "default"
             ? { interactionMode: body.interactionMode as InteractionMode }
             : {}),
-          ...(typeof body.metadata === "object" && body.metadata !== null ? { metadata: body.metadata } : {}),
+          ...(caller !== undefined || (typeof body.metadata === "object" && body.metadata !== null)
+            ? { metadata: { ...body.metadata, ...(caller === undefined ? {} : { owner: caller.owner }) } }
+            : {}),
         });
+        if (!ownedBy(caller, thread)) throw notFound(thread.id);
         return json({ thread }, 201);
       }
 
@@ -158,6 +236,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
 
       const threadId = decodeURIComponent(match[1]!);
       assertSafeThreadId(threadId);
+      if (caller !== undefined && !ownedBy(caller, await runtime.getThread(threadId))) throw notFound(threadId);
       const sub = match[2];
 
       if (!sub) {
@@ -318,7 +397,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
 
       // POST /threads/:id/messages
       if (sub === "messages" && method === "POST") {
-        const body = await readJsonBody(request);
+        const body = await readJsonBody(request, maxBodyBytes);
         if (typeof body.text !== "string" || !body.text.trim()) {
           return json({ error: { code: "input_invalid", message: "text is required." } }, 400);
         }
@@ -336,7 +415,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
 
       // POST /threads/:id/actions
       if (sub === "actions" && method === "POST") {
-        const body = await readJsonBody(request);
+        const body = await readJsonBody(request, maxBodyBytes);
         switch (body.action) {
           case "approval": {
             const ok = runtime.resolveApproval(
@@ -351,6 +430,15 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
             const ok = runtime.answerQuestion(threadId, String(body.askId ?? ""), {
               text: typeof body.text === "string" ? body.text : "",
               ...(typeof body.answers === "object" && body.answers !== null ? { answers: body.answers } : {}),
+            });
+            return json({ ok }, ok ? 200 : 404);
+          }
+          case "tool_result": {
+            const ok = runtime.reply(threadId, {
+              type: "user.tool_result",
+              ask_id: String(body.askId ?? ""),
+              content: typeof body.content === "string" ? body.content : JSON.stringify(body.content ?? ""),
+              is_error: body.isError === true,
             });
             return json({ ok }, ok ? 200 : 404);
           }
@@ -412,22 +500,13 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
 
   const nodeHandler = (req: IncomingMessage, res: ServerResponse): void => {
     const controller = new AbortController();
-    req.once("close", () => controller.abort());
+    // The response's close is the reader leaving; the request's comes as soon as its body has been read.
+    res.once("close", () => {
+      if (!res.writableFinished) controller.abort();
+    });
 
     void (async () => {
       try {
-        // Authenticate BEFORE reading or buffering any request body bytes.
-        const rawAuth = Array.isArray(req.headers.authorization)
-          ? req.headers.authorization[0]
-          : req.headers.authorization;
-        if (!checkAuthHeader(rawAuth, authToken)) {
-          res.statusCode = 401;
-          res.setHeader("content-type", "application/json; charset=utf-8");
-          res.end(JSON.stringify({ error: { code: "unauthorized", message: "Missing or invalid bearer token." } }));
-          req.resume();
-          return;
-        }
-
         const host = req.headers.host ?? "localhost";
         const url = `http://${host}${req.url ?? "/"}`;
         const headers = new Headers();
@@ -440,6 +519,14 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
           }
         }
         const method = req.method ?? "GET";
+        // Authenticate BEFORE reading or buffering any request body bytes.
+        const screened = await screen(new Request(url, { method, headers }));
+        if (screened instanceof Response) {
+          res.writeHead(screened.status, Object.fromEntries(screened.headers));
+          res.end(await screened.text());
+          req.resume();
+          return;
+        }
         const hasBody = method !== "GET" && method !== "HEAD";
         let body: Buffer | undefined;
         if (hasBody) {
@@ -465,7 +552,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
           signal: controller.signal,
           ...(body && body.length > 0 ? { body: new Uint8Array(body) } : {}),
         });
-        const response = await handleFetch(request);
+        const response = await handleFor(request, screened);
         res.statusCode = response.status;
         response.headers.forEach((value, key) => res.setHeader(key, value));
         if (!response.body) {
@@ -473,6 +560,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
           return;
         }
         const reader = response.body.getReader();
+        controller.signal.addEventListener("abort", () => void reader.cancel().catch(() => undefined), { once: true });
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;

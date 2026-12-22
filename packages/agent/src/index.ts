@@ -46,10 +46,14 @@ export {
   type SendMessageOptions,
   type SendMessageReceipt,
   type ThreadBackend,
+  type ThreadRun,
+  type ThreadRunInput,
+  type ThreadRunOutcome,
   type ThreadRuntime,
   type ThreadRuntimeOptions,
 } from "./thread-runtime.ts";
-export { createAgentServer, type AgentServer, type AgentServerOptions } from "./server.ts";
+export { createAgUiBackend, type AgUiBackendOptions } from "./ag-ui-backend.ts";
+export { createAgentServer, type AgentServer, type AgentServerOptions, type Caller } from "./server.ts";
 export {
   appLoadoutFor,
   appLoadouts,
@@ -93,9 +97,12 @@ export {
   ZERO_USAGE,
   type ApprovalAsk,
   type Ask,
+  type AskReply,
+  type ClientTool,
   type EphemeralDeltaEvent,
   type GateRisk,
   type GateStatus,
+  type HistoryMessage,
   type InteractionMode,
   type LiveSessionEvent,
   type ModelDescriptor,

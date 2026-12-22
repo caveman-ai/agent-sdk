@@ -12,15 +12,13 @@ import {
   type HarnessModel,
   type HarnessStreamFn,
   type HarnessTool,
-  type SessionEvent as HarnessSessionEvent,
 } from "@caveman-ai/harness";
 import type { AgentDefinition } from "./agent.ts";
 import { LiveEventCoalescer } from "./coalescer.ts";
+import { createHarnessEventTranslator, usageOfTurn } from "./harness-events.ts";
 import { loadSkillTool, refuseLoadSkillClash, resolveSkills, skillsIndex } from "./skill.ts";
 import {
   CavemanError,
-  extractStreamingUiBlocks,
-  ZERO_USAGE,
   type EphemeralDeltaEvent,
   type LiveSessionEvent,
   type SessionEvent,
@@ -56,7 +54,7 @@ export function inProcessSurface(agent: AgentDefinition | undefined, options: { 
     parameters: t.inputSchema as any,
     execute: async (_id: string, params: any) => {
       const res = await t.call(params);
-      return { content: [{ type: "text" as const, text: res.content }], details: { isError: res.isError } };
+      return { content: [{ type: "text" as const, text: res.content }], details: { isError: res.isError }, isError: res.isError };
     },
   }));
 
@@ -130,14 +128,6 @@ export interface InProcessStream extends AsyncIterable<LiveSessionEvent> {
   readonly result: Promise<InProcessRunResult>;
 }
 
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part) => (part && typeof part === "object" && (part as { type?: unknown }).type === "text" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
-    .join("");
-}
-
 /** Runs an AgentDefinition directly in-process on Harness (zero external binary). */
 export async function runInProcess(options: InProcessRunOptions): Promise<InProcessRunResult> {
   const cwd = options.cwd ?? process.cwd();
@@ -190,12 +180,12 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
       options.onLiveEvent?.(ev);
     },
   });
-  const emit = (type: SessionEvent["type"], data: any) => {
+  const emit = (type: SessionEvent["type"], data: unknown) => {
     const ev = { seq: ++seq, type, created_at: new Date().toISOString(), data } as SessionEvent;
     events.push(ev);
     coalescer.push(ev);
   };
-  const emitDelta = (type: EphemeralDeltaEvent["type"], data: any) => {
+  const emitDelta = (type: EphemeralDeltaEvent["type"], data: unknown) => {
     const ev = { seq: --deltaSeq, type, created_at: new Date().toISOString(), data } as EphemeralDeltaEvent;
     coalescer.push(ev);
   };
@@ -233,127 +223,16 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
   emit("session.status", { status: "running", stop_reason: null, model: model.id });
   emit("user.message", { text: options.task, origin: "sdk" });
 
-  let messageOrdinal = 0;
-  let lastEmittedMessageText = "";
-  const messageBuffers = new Map<string, string>();
-  const lastUiSnapshots = new Map<string, string>();
-  const toolOutputLengths = new Map<string, number>();
-
-  const emitStreamingUiDiffs = (itemId: string, fullText: string) => {
-    if (!fullText.includes("```") && !fullText.includes("~~~")) return;
-    const blocks = extractStreamingUiBlocks(fullText, { streaming: true, idPrefix: itemId });
-    for (const block of blocks) {
-      const fingerprint = JSON.stringify(block);
-      if (lastUiSnapshots.get(block.id) === fingerprint) continue;
-      lastUiSnapshots.set(block.id, fingerprint);
-      emitDelta("agent.ui.block.delta", block);
-    }
-  };
+  const translator = createHarnessEventTranslator({ emit, emitDelta });
 
   try {
     const outcome = await session.runTurn(options.task, {
       ...(options.signal === undefined ? {} : { signal: options.signal }),
-      onEvent: (ev: HarnessSessionEvent) => {
-        if (ev.type === "pi") {
-          const pe = ev.event as any;
-          if (pe.type === "message_start" && pe.message?.role === "assistant") {
-            messageOrdinal += 1;
-          } else if (pe.type === "message_update") {
-            const ame = pe.assistantMessageEvent as any;
-            const contentIndex = typeof ame?.contentIndex === "number" ? ame.contentIndex : 0;
-            const itemId = `m${messageOrdinal}:c${contentIndex}`;
-            if (ame?.type === "text_delta" && typeof ame.delta === "string" && ame.delta.length > 0) {
-              emitDelta("agent.message.delta", { item_id: itemId, delta: ame.delta });
-              const next = (messageBuffers.get(itemId) ?? "") + ame.delta;
-              messageBuffers.set(itemId, next);
-              emitStreamingUiDiffs(itemId, next);
-            } else if (ame?.type === "thinking_delta" && typeof ame.delta === "string" && ame.delta.length > 0) {
-              emitDelta("agent.thinking.delta", { item_id: itemId, delta: ame.delta });
-            } else if (ame?.type === "toolcall_delta" && typeof ame.delta === "string" && ame.delta.length > 0) {
-              const partial = ame.partial?.content?.[contentIndex];
-              const id = typeof partial?.id === "string" ? partial.id : `tc_${messageOrdinal}_${contentIndex}`;
-              const name = typeof partial?.name === "string" ? partial.name : undefined;
-              emitDelta("agent.tool_use.delta", { id, ...(name === undefined ? {} : { name }), delta: ame.delta });
-            }
-          } else if (pe.type === "message_end" && pe.message?.role === "assistant") {
-            const msgStop = pe.message.stopReason;
-            if (msgStop === "error" || msgStop === "aborted") {
-              return;
-            }
-            const content = Array.isArray(pe.message.content) ? pe.message.content : [];
-            const joinedParts: string[] = [];
-            for (const [index, block] of content.entries()) {
-              const itemId = `m${messageOrdinal}:c${index}`;
-              if (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim() !== "") {
-                emit("agent.thinking", { item_id: itemId, text: block.thinking });
-              } else if (block?.type === "text" && typeof block.text === "string") {
-                joinedParts.push(block.text);
-                if (block.text.trim() !== "") {
-                  emit("agent.message", { item_id: itemId, text: block.text });
-                  for (const uiBlock of extractStreamingUiBlocks(block.text, { streaming: false, idPrefix: itemId })) {
-                    emit("agent.ui.block", uiBlock);
-                  }
-                }
-              }
-            }
-            const joined = joinedParts.join("");
-            if (joined.trim() !== "") lastEmittedMessageText = joined;
-          } else if (pe.type === "tool_execution_start") {
-            const id = String(pe.toolCallId ?? "");
-            toolOutputLengths.set(id, 0);
-            emit("agent.tool_use", { id, name: String(pe.toolName ?? ""), input: pe.args ?? {} });
-          } else if (pe.type === "tool_execution_update") {
-            const id = String(pe.toolCallId ?? "");
-            const detailsDelta = typeof pe.partialResult?.details?.delta === "string" ? pe.partialResult.details.delta : undefined;
-            if (detailsDelta && detailsDelta.length > 0) {
-              emitDelta("agent.tool_output.delta", { tool_use_id: id, delta: detailsDelta });
-              toolOutputLengths.set(id, (toolOutputLengths.get(id) ?? 0) + detailsDelta.length);
-            } else {
-              const full = contentText(pe.partialResult?.content);
-              const prevLen = toolOutputLengths.get(id) ?? 0;
-              if (full.length > prevLen) {
-                emitDelta("agent.tool_output.delta", { tool_use_id: id, delta: full.slice(prevLen) });
-                toolOutputLengths.set(id, full.length);
-              }
-            }
-          } else if (pe.type === "tool_execution_end") {
-            const id = String(pe.toolCallId ?? "");
-            toolOutputLengths.delete(id);
-            emit("agent.tool_result", { tool_use_id: id, is_error: Boolean(pe.isError), output: pe.result ?? "" });
-          }
-        } else if (ev.type === "gate_requested") {
-          emit("gate.requested", {
-            gate_id: ev.request.gateId,
-            tool: ev.request.tool,
-            action: ev.request.action,
-            risk: ev.request.risk,
-            summary: ev.request.summary,
-            input: ev.request.input,
-          });
-        } else if (ev.type === "gate_decided") {
-          emit("gate.decided", {
-            gate_id: ev.decision.gateId,
-            tool: ev.request.tool,
-            status: ev.decision.status,
-            ...(ev.decision.reason === undefined ? {} : { reason: ev.decision.reason }),
-            ...(ev.decision.decidedBy === undefined ? {} : { decided_by: ev.decision.decidedBy }),
-          });
-        }
-      },
+      onEvent: translator.push,
     });
     const finalText = outcome.finalText ?? "";
-    if (finalText && finalText !== lastEmittedMessageText) {
-      emit("agent.message", { text: finalText });
-      for (const uiBlock of extractStreamingUiBlocks(finalText, { streaming: false, idPrefix: `m${messageOrdinal}:final` })) {
-        emit("agent.ui.block", uiBlock);
-      }
-    }
-    const usage: Usage = {
-      input_tokens: outcome.usage?.input ?? ZERO_USAGE.input_tokens,
-      output_tokens: outcome.usage?.output ?? ZERO_USAGE.output_tokens,
-      cache_read_tokens: outcome.usage?.cacheRead ?? ZERO_USAGE.cache_read_tokens,
-      cost_usd: outcome.usage?.costUsd ?? ZERO_USAGE.cost_usd,
-    };
+    translator.finish(finalText);
+    const usage = usageOfTurn(outcome.usage);
     emit("session.usage", usage);
     const stopReason: StopReason = outcome.status === "error" ? "error" : outcome.status === "stopped" ? "interrupted" : "end_turn";
     emit("session.status", { status: "terminated", stop_reason: stopReason, model: model.id });

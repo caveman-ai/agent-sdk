@@ -9,6 +9,9 @@
  *    `agent.tool_output.delta`, `plan.delta`) flow through `LiveEventCoalescer` (default 50ms)
  *    to live subscribers without bloating durable journals or remote event stores.
  *  - Per-thread turns execute strictly serialized with cooperative queue/steer/abort handling.
+ *  - Subscribers see events in the order they were said: a delta never overtakes a durable event still being stored.
+ *  - A turn parks on what only its caller can answer (an approval, a question, a caller-side tool). `run()` is one
+ *    exchange with a thread: it ends when the turn ends or parks, and the next `run()` answers and follows on.
  */
 import { randomUUID } from "node:crypto";
 import {
@@ -23,14 +26,16 @@ import {
   type GateProvider,
   type HarnessModel,
   type HarnessStreamFn,
+  type HarnessTool,
   type ParetoRouter,
-  type SessionEvent as HarnessSessionEvent,
   type WorktreeEnv,
 } from "@caveman-ai/harness";
 import { Agents } from "@caveman-ai/sdk/agents";
 import type { AgentDefinition } from "./agent.ts";
+import { assertClientTools, clientToolsKey, sortedClientTools } from "./client-tools.ts";
 import { publishedAgentOf, startCloud } from "./cloud.ts";
 import { LiveEventCoalescer } from "./coalescer.ts";
+import { addUsage, createHarnessEventTranslator, usageOfTurn, usageSince } from "./harness-events.ts";
 import { inProcessSurface } from "./inprocess.ts";
 import type { Transport } from "./session.ts";
 import {
@@ -46,7 +51,11 @@ import {
   isEphemeralEvent,
   ZERO_USAGE,
   type ApprovalAsk,
+  type Ask,
+  type AskReply,
+  type ClientTool,
   type EphemeralDeltaEvent,
+  type HistoryMessage,
   type InteractionMode,
   type LiveSessionEvent,
   type ModelDescriptor,
@@ -56,6 +65,7 @@ import {
   type SessionEvent,
   type StopReason,
   type StructuredQuestion,
+  type ToolAsk,
   type Usage,
 } from "./types.ts";
 
@@ -74,6 +84,44 @@ export interface SendMessageOptions {
   readonly interactionMode?: InteractionMode;
   readonly developerContext?: string;
   readonly systemContext?: string;
+  /** Tools the caller runs, offered to the agent for the turn this message starts. */
+  readonly clientTools?: ReadonlyArray<ClientTool>;
+}
+
+/** One exchange with a thread: a new message, answers to what the last run parked on, or both. */
+export interface ThreadRunInput extends Omit<SendMessageOptions, "mode"> {
+  readonly text?: string;
+  /** Answers by `ask_id`. While a turn is parked, a run answers every open ask. */
+  readonly replies?: ReadonlyArray<AskReply>;
+  /**
+   * The caller's own account of the conversation before `text`. When its user messages differ from the thread's (a
+   * thread this runtime has not seen, or an earlier message edited), it replaces them. Omit it to trust the thread.
+   */
+  readonly history?: ReadonlyArray<HistoryMessage>;
+  /** Aborting interrupts the turn. */
+  readonly signal?: AbortSignal;
+  readonly coalesceMs?: number;
+}
+
+export interface ThreadRunOutcome {
+  /** `requires_action`: the turn is parked on `asks`, and another `run()` continues it. */
+  readonly status: "completed" | "requires_action" | "interrupted" | "budget_reached" | "failed";
+  readonly asks: ReadonlyArray<Ask>;
+  /** The agent's last message in the run. */
+  readonly text: string;
+  /** The whole turn's usage, said by the run its turn ends in. */
+  readonly usage?: Usage;
+  readonly error?: { readonly code: string; readonly message: string };
+}
+
+export interface ThreadRun {
+  readonly threadId: string;
+  /** The turn this run follows. */
+  readonly turnId: string;
+  /** Every event of the run, once. Leaving the loop early stops following; the turn goes on. */
+  readonly events: AsyncIterable<LiveSessionEvent>;
+  /** How the run ended. Rejects with `run_left` when the loop over `events` was left before that. */
+  readonly outcome: Promise<ThreadRunOutcome>;
 }
 
 export interface SendMessageReceipt {
@@ -92,7 +140,11 @@ export interface BackendTurnContext {
   readonly developerContext?: string;
   readonly systemContext?: string;
   /** Durable prior conversation turns in this thread (including copied history on forked/reopened threads). */
-  readonly priorMessages: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly text: string }>;
+  readonly priorMessages: ReadonlyArray<HistoryMessage>;
+  /** `priorMessages` replaced what the backend knew of this thread: start its conversation again from them. */
+  readonly historyReplaced: boolean;
+  /** Tools the caller runs. The backend offers them to its agent and calls `requestTool` when one is used. */
+  readonly clientTools: ReadonlyArray<ClientTool>;
   readonly signal: AbortSignal;
   /** Emits a durable event (persisted to ThreadStore + forwarded to subscribers). */
   readonly emitDurable: <T extends SessionEvent["type"]>(
@@ -104,20 +156,18 @@ export interface BackendTurnContext {
     type: T,
     data: Extract<EphemeralDeltaEvent, { readonly type: T }>["data"],
   ) => void;
-  /** Parks the running turn until the caller resolves an interactive approval ask. */
-  readonly requestApproval: (ask: Omit<ApprovalAsk, "ask_id" | "kind">) => Promise<{
-    readonly decision: "allow" | "deny";
-    readonly message?: string;
-  }>;
+  /** Parks the running turn until the caller decides. Aborting `signal` withdraws the ask as denied. */
+  readonly requestApproval: (
+    ask: Omit<ApprovalAsk, "ask_id" | "kind">,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<{ readonly decision: "allow" | "deny"; readonly message?: string }>;
   /** Parks the running turn until the caller answers structured question(s). */
-  readonly requestQuestion: (ask: {
-    readonly question: string;
-    readonly options?: ReadonlyArray<string>;
-    readonly questions?: ReadonlyArray<StructuredQuestion>;
-  }) => Promise<{
+  readonly requestQuestion: (ask: Omit<QuestionAsk, "ask_id" | "kind">) => Promise<{
     readonly text: string;
     readonly answers: Readonly<Record<string, string | ReadonlyArray<string>>>;
   }>;
+  /** Parks the running turn until the caller has run one of `clientTools`. */
+  readonly requestTool: (ask: Omit<ToolAsk, "ask_id" | "kind">) => Promise<{ readonly content: string; readonly isError: boolean }>;
   /** Emits `plan.proposed` and optionally awaits plan decision when caller pauses for sign-off. */
   readonly proposePlan: (input: { readonly title?: string; readonly plan: string }) => Promise<{
     readonly planId: string;
@@ -163,10 +213,16 @@ export interface ThreadRuntimeOptions {
   readonly forceStopGraceMs?: number;
 }
 
+type NewAsk = Omit<ApprovalAsk, "ask_id"> | Omit<QuestionAsk, "ask_id"> | Omit<ToolAsk, "ask_id">;
+type AskSource = "caller" | "expired" | "cancelled";
+
 interface PendingAsk {
-  readonly kind: "approval" | "question" | "plan";
-  readonly resolve: (value: any) => void;
-  readonly reject: (error: Error) => void;
+  readonly ask: Ask;
+  readonly settle: (reply: AskReply | CavemanError, by: AskSource) => void;
+}
+
+interface QueuedTurn extends QueuedMessage, Pick<SendMessageOptions, "developerContext" | "systemContext" | "clientTools"> {
+  readonly historyReplaced?: boolean;
 }
 
 interface ActiveThreadState {
@@ -176,11 +232,62 @@ interface ActiveThreadState {
   seq: number;
   deltaSeq: number;
   currentTurnId: string | null;
+  /** The last event before the running turn: what a run reads the turn from. */
+  turnStartSeq: number;
+  /** The last event a run of the current turn delivered; none when no run followed it, or it was seen to its end. */
+  followedTo: number | null;
+  /** A run is following this thread. */
+  followed: boolean;
   abortController: AbortController | null;
-  queue: QueuedMessage[];
+  queue: QueuedTurn[];
   pendingAsks: Map<string, PendingAsk>;
+  /** A subagent's thread asks through the thread that spawned it: its caller is the one listening. */
+  askUpstream: ((ask: NewAsk, signal?: AbortSignal) => Promise<AskReply>) | null;
   subscribers: Set<{ coalescer: LiveEventCoalescer; listener: (ev: LiveSessionEvent) => void }>;
   drainPromise: Promise<void> | null;
+  /** Events on their way out, in order. */
+  outbox: Promise<unknown>;
+  outboxSize: number;
+}
+
+const newThreadState = (initialized: boolean, seq: number): ActiveThreadState => ({
+  initialized,
+  deleted: false,
+  running: false,
+  seq,
+  deltaSeq: 0,
+  currentTurnId: null,
+  turnStartSeq: seq,
+  followedTo: null,
+  followed: false,
+  abortController: null,
+  queue: [],
+  pendingAsks: new Map(),
+  askUpstream: null,
+  subscribers: new Set(),
+  drainPromise: null,
+  outbox: Promise.resolve(),
+  outboxSize: 0,
+});
+
+const REPLY_TYPE = { approval: "user.approval", question: "user.answer", tool: "user.tool_result" } as const;
+
+/** The conversation a thread's events tell, from the last time its history was replaced. */
+function historyOf(events: ReadonlyArray<SessionEvent>): Array<HistoryMessage> {
+  let messages: Array<HistoryMessage> = [];
+  for (const event of events) {
+    if (event.type === "thread.history_replaced") messages = [...event.data.messages];
+    else if (event.type === "user.message") messages.push({ role: "user", text: event.data.text });
+    else if (event.type === "agent.message") messages.push({ role: "assistant", text: event.data.text });
+  }
+  return messages;
+}
+
+/** Whether two accounts of a conversation hold the same user messages. Replies may be split or trimmed differently. */
+function sameConversation(a: ReadonlyArray<HistoryMessage>, b: ReadonlyArray<HistoryMessage>): boolean {
+  const said = (messages: ReadonlyArray<HistoryMessage>) => messages.filter((m) => m.role === "user").map((m) => m.text.trim());
+  const [left, right] = [said(a), said(b)];
+  return left.length === right.length && left.every((text, i) => text === right[i]);
 }
 
 export interface ThreadRuntime {
@@ -201,6 +308,16 @@ export interface ThreadRuntime {
   sendAndWait(threadId: string, text: string, options?: SendMessageOptions): Promise<BackendTurnOutcome>;
   editQueued(threadId: string, inputId: string, text: string): boolean;
   removeQueued(threadId: string, inputId: string): boolean;
+  /**
+   * One exchange with a thread, created when it does not exist: sends `text`, answers `replies`, and follows the turn
+   * until it ends or parks. One run follows a thread at a time (`thread_busy`), a parked turn takes a run only with an
+   * answer to each of its asks (`asks_open`), and an answer to an ask that is gone runs nothing (`ask_not_open`).
+   */
+  run(threadId: string, input: ThreadRunInput): Promise<ThreadRun>;
+  /** What the thread's turn is parked on. */
+  getOpenAsks(threadId: string): ReadonlyArray<Ask>;
+  /** Answers one open ask; false when it is not open or `reply` is not the kind it takes. */
+  reply(threadId: string, reply: AskReply): boolean;
   interrupt(threadId: string): Promise<void>;
   forceStop(threadId: string): Promise<void>;
   resolveApproval(threadId: string, askId: string, decision: "allow" | "deny", message?: string): boolean;
@@ -237,19 +354,7 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       state.initialized = true;
       return state;
     }
-    state = {
-      initialized: true,
-      deleted: false,
-      running: false,
-      seq: snap?.newestSeq ?? 0,
-      deltaSeq: 0,
-      currentTurnId: null,
-      abortController: null,
-      queue: [],
-      pendingAsks: new Map(),
-      subscribers: new Set(),
-      drainPromise: null,
-    };
+    state = newThreadState(true, snap?.newestSeq ?? 0);
     threads.set(threadId, state);
     return state;
   };
@@ -258,6 +363,16 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
     for (const sub of state.subscribers) {
       sub.coalescer.push(event);
     }
+  };
+
+  /** Runs `step` after every event already on its way out. */
+  const enqueue = <T>(state: ActiveThreadState, step: () => T | Promise<T>): Promise<T> => {
+    state.outboxSize += 1;
+    const done = state.outbox.then(step).finally(() => {
+      state.outboxSize -= 1;
+    });
+    state.outbox = done.catch(() => undefined);
+    return done;
   };
 
   const emitDurable = async (
@@ -273,14 +388,16 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       created_at: new Date().toISOString(),
       data,
     } as SessionEvent;
-    try {
-      await store.appendEvent(threadId, event);
-    } catch {
-      if (state.deleted) return undefined;
-      throw new CavemanError("store_write_failed", `Failed to persist event ${type} for thread ${threadId}.`);
-    }
-    broadcast(state, event);
-    return event;
+    return enqueue(state, async () => {
+      try {
+        await store.appendEvent(threadId, event);
+      } catch {
+        if (state.deleted) return undefined;
+        throw new CavemanError("store_write_failed", `Failed to persist event ${type} for thread ${threadId}.`);
+      }
+      broadcast(state, event);
+      return event;
+    });
   };
 
   const emitDelta = (
@@ -294,17 +411,55 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       created_at: new Date().toISOString(),
       data,
     } as EphemeralDeltaEvent;
-    broadcast(state, event);
+    if (state.outboxSize === 0) broadcast(state, event);
+    else void enqueue(state, () => broadcast(state, event));
+  };
+
+  /** Parks the turn on `ask` until it is answered, withdrawn by `signal`, or the turn stops. */
+  const park = (threadId: string, state: ActiveThreadState, ask: NewAsk, signal?: AbortSignal): Promise<AskReply> => {
+    if (state.askUpstream) {
+      // The asking call is one of the subagent's own, which the parent's caller never sees. The ask goes when the
+      // subagent stops, too.
+      const stops = [signal, state.abortController?.signal].filter((s) => s !== undefined);
+      return state.askUpstream({ ...ask, tool_use_id: undefined }, AbortSignal.any(stops));
+    }
+    const askId = `ask_${randomUUID().slice(0, 12)}`;
+    const full = { ask_id: askId, ...ask } as Ask;
+    const withdrawn: AskReply = { type: "user.approval", ask_id: askId, decision: "deny", message: "Not answered in time." };
+    if (signal?.aborted) return Promise.resolve(withdrawn);
+    return new Promise<AskReply>((resolve, reject) => {
+      const settle: PendingAsk["settle"] = (reply, by) => {
+        if (!state.pendingAsks.delete(askId)) return;
+        signal?.removeEventListener("abort", withdraw);
+        void emitDurable(threadId, state, "action.resolved", { ask_id: askId, by }).catch(() => undefined);
+        if (state.pendingAsks.size === 0 && by !== "cancelled") {
+          void emitDurable(threadId, state, "session.status", { status: "running", stop_reason: null }).catch(() => undefined);
+        }
+        if (reply instanceof CavemanError) reject(reply);
+        else resolve(reply);
+      };
+      const withdraw = () => settle(withdrawn, "expired");
+      // Open before anyone can read of it: an answer may come the moment the ask is said.
+      state.pendingAsks.set(askId, { ask: full, settle });
+      signal?.addEventListener("abort", withdraw, { once: true });
+      Promise.all([
+        emitDurable(threadId, state, "requires_action", full),
+        emitDurable(threadId, state, "session.status", { status: "requires_action", stop_reason: null }),
+      ]).catch((failure) => {
+        state.pendingAsks.delete(askId);
+        reject(failure);
+      });
+    });
   };
 
   const rejectAllPendingAsks = (state: ActiveThreadState, reason: string): void => {
-    for (const [id, pending] of state.pendingAsks) {
-      state.pendingAsks.delete(id);
-      if (pending.kind === "approval") {
-        pending.resolve({ decision: "deny", message: reason });
-      } else {
-        pending.reject(new CavemanError("interrupted", reason));
-      }
+    for (const { ask, settle } of [...state.pendingAsks.values()]) {
+      settle(
+        ask.kind === "approval"
+          ? { type: "user.approval", ask_id: ask.ask_id, decision: "deny", message: reason }
+          : new CavemanError("interrupted", reason),
+        "cancelled",
+      );
     }
   };
 
@@ -315,11 +470,13 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
 
     state.running = true;
     const run = (async () => {
-      let current: QueuedMessage | undefined = next;
+      let current: QueuedTurn | undefined = next;
       while (current) {
         const msg = current;
         const turnId = `turn_${randomUUID().slice(0, 12)}`;
         state.currentTurnId = turnId;
+        state.turnStartSeq = state.seq;
+        state.followedTo = null;
         const abortController = new AbortController();
         state.abortController = abortController;
 
@@ -332,11 +489,7 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
 
         // Snapshot durable prior messages before appending this turn's user.message (supports forks & restarts).
         const priorSnap = await store.getSnapshotWindow(threadId, { tail: 200 });
-        const priorMessages: Array<{ readonly role: "user" | "assistant"; readonly text: string }> = [];
-        for (const ev of priorSnap?.events ?? []) {
-          if (ev.type === "user.message") priorMessages.push({ role: "user", text: ev.data.text });
-          else if (ev.type === "agent.message") priorMessages.push({ role: "assistant", text: ev.data.text });
-        }
+        const priorMessages = historyOf(priorSnap?.events ?? []);
 
         const effectiveMode = msg.interactionMode ?? thread.interactionMode;
         const effectiveModel = msg.model ?? thread.model;
@@ -373,7 +526,11 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
             text: msg.text,
             ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
             interactionMode: effectiveMode,
+            ...(msg.developerContext === undefined ? {} : { developerContext: msg.developerContext }),
+            ...(msg.systemContext === undefined ? {} : { systemContext: msg.systemContext }),
             priorMessages,
+            historyReplaced: msg.historyReplaced === true,
+            clientTools: msg.clientTools ?? [],
             signal: abortController.signal,
             emitDurable: async (type, data) => {
               await emitDurable(threadId, state, type, data);
@@ -381,40 +538,20 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
             emitDelta: (type, data) => {
               emitDelta(state, type, data);
             },
-            requestApproval: async (ask) => {
-              const askId = `ask_${randomUUID().slice(0, 12)}`;
-              await emitDurable(threadId, state, "requires_action", {
-                ask_id: askId,
-                kind: "approval",
-                ...ask,
-              });
-              await emitDurable(threadId, state, "session.status", {
-                status: "requires_action",
-                stop_reason: null,
-                ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
-              });
-              return new Promise<{ readonly decision: "allow" | "deny"; readonly message?: string }>((resolve, reject) => {
-                state.pendingAsks.set(askId, { kind: "approval", resolve, reject });
-              });
+            requestApproval: async (ask, options) => {
+              const reply = await park(threadId, state, { kind: "approval", ...ask }, options?.signal);
+              if (reply.type !== "user.approval") return { decision: "deny" };
+              return { decision: reply.decision, ...(reply.message === undefined ? {} : { message: reply.message }) };
             },
             requestQuestion: async (ask) => {
-              const askId = `ask_${randomUUID().slice(0, 12)}`;
-              const payload: QuestionAsk = {
-                ask_id: askId,
-                kind: "question",
-                question: ask.question,
-                ...(ask.options === undefined ? {} : { options: ask.options }),
-                ...(ask.questions === undefined ? {} : { questions: ask.questions }),
-              };
-              await emitDurable(threadId, state, "requires_action", payload);
-              await emitDurable(threadId, state, "session.status", {
-                status: "requires_action",
-                stop_reason: null,
-                ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
-              });
-              return new Promise((resolve, reject) => {
-                state.pendingAsks.set(askId, { kind: "question", resolve, reject });
-              });
+              const reply = await park(threadId, state, { kind: "question", ...ask });
+              return reply.type === "user.answer" ? { text: reply.text, answers: reply.answers ?? {} } : { text: "", answers: {} };
+            },
+            requestTool: async (ask) => {
+              const reply = await park(threadId, state, { kind: "tool", ...ask });
+              return reply.type === "user.tool_result"
+                ? { content: reply.content, isError: reply.is_error }
+                : { content: `No result for ${ask.name}.`, isError: true };
             },
             proposePlan: async (input) => {
               const planId = `plan_${randomUUID().slice(0, 12)}`;
@@ -431,6 +568,7 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
               const child = await runtime.createThread({
                 title: sub.title ?? "Subagent",
                 parentThreadId: threadId,
+                ...(thread.metadata === undefined ? {} : { metadata: thread.metadata }),
                 model: sub.model ?? effectiveModel,
                 backend: backend.name,
               });
@@ -440,6 +578,9 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
                 title: child.title,
                 status: "running",
               });
+              (await ensureActive(child.id)).askUpstream = (ask, signal) => park(threadId, state, ask, signal);
+              const stopChild = () => void runtime.interrupt(child.id);
+              abortController.signal.addEventListener("abort", stopChild, { once: true });
               try {
                 const res = await runtime.sendAndWait(child.id, sub.task, {
                   ...(sub.model === undefined ? {} : { model: sub.model }),
@@ -462,14 +603,19 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
                   summary: msgText.slice(0, 500),
                 });
                 throw err;
+              } finally {
+                abortController.signal.removeEventListener("abort", stopChild);
               }
             },
             drainSteers: () => {
               const steers: QueuedMessage[] = [];
-              const remaining: QueuedMessage[] = [];
+              const remaining: QueuedTurn[] = [];
               for (const item of state.queue) {
-                if (item.mode === "steer") steers.push(item);
-                else remaining.push(item);
+                if (item.mode === "steer") {
+                  steers.push(item);
+                  // The turn takes it now: part of the conversation from here on.
+                  void emitDurable(threadId, state, "user.message", { text: item.text, origin: "user", input_id: item.inputId }).catch(() => undefined);
+                } else remaining.push(item);
               }
               state.queue = remaining;
               return steers;
@@ -522,6 +668,210 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       state.drainPromise = null;
     });
     state.drainPromise = run;
+  };
+
+  /** Queues one message and starts the thread's turns when none is running. */
+  const admit = async (
+    threadId: string,
+    state: ActiveThreadState,
+    text: string,
+    opts: SendMessageOptions & Pick<QueuedTurn, "historyReplaced">,
+  ): Promise<SendMessageReceipt> => {
+    if (opts.clientTools !== undefined) assertClientTools(opts.clientTools);
+    const inputId = `in_${randomUUID().slice(0, 12)}`;
+    const mode = opts.mode ?? "follow_up";
+    const queued = state.running;
+    state.queue.push({
+      inputId,
+      text,
+      mode,
+      ...(opts.model === undefined ? {} : { model: opts.model }),
+      ...(opts.interactionMode === undefined ? {} : { interactionMode: opts.interactionMode }),
+      ...(opts.developerContext === undefined ? {} : { developerContext: opts.developerContext }),
+      ...(opts.systemContext === undefined ? {} : { systemContext: opts.systemContext }),
+      ...(opts.clientTools === undefined ? {} : { clientTools: opts.clientTools }),
+      ...(opts.historyReplaced === true ? { historyReplaced: true } : {}),
+      createdAt: new Date().toISOString(),
+    });
+    if (queued) await emitDurable(threadId, state, "turn.queued", { input_id: inputId, text, mode });
+    drainQueue(threadId, state);
+    return { inputId, queued, mode };
+  };
+
+  /** Follows the running turn (or the one `text` starts) from where the last run left it to its end or its next park. */
+  const followRun = async (
+    threadId: string,
+    state: ActiveThreadState,
+    input: ThreadRunInput,
+    text: string | undefined,
+    asks: ReadonlyArray<Ask>,
+    unseen: boolean,
+    historyReplaced: boolean,
+  ): Promise<ThreadRun> => {
+    // A new message after a turn that ended unseen starts its own turn: what the last one said stays in the thread.
+    const continues = state.running || (unseen && text === undefined);
+    const from = continues ? (state.followedTo ?? state.turnStartSeq) : state.seq;
+
+    const ready: LiveSessionEvent[] = [];
+    let wake: (() => void) | undefined;
+    let ended = false;
+    let settle!: (outcome: ThreadRunOutcome) => void;
+    let leave!: (left: CavemanError) => void;
+    const outcome = new Promise<ThreadRunOutcome>((resolve, reject) => {
+      settle = resolve;
+      leave = reject;
+    });
+    outcome.catch(() => undefined);
+    let turnKnown!: (turnId: string) => void;
+    const turn = new Promise<string>((resolve) => (turnKnown = resolve));
+
+    // What the turn waits on, read off its events: calls running, asks open, and this run's answers not yet taken.
+    const openTools = new Set<string>();
+    const openAsks = new Map<string, Ask>();
+    const untaken = new Set(asks.map((ask) => ask.ask_id));
+    let lastText = "";
+    let usage: Usage | undefined;
+    let error: ThreadRunOutcome["error"];
+    let stopReason: StopReason | null = null;
+    let last = from;
+
+    const track = (event: SessionEvent): void => {
+      if (event.type === "agent.tool_use") openTools.add(event.data.id);
+      else if (event.type === "agent.tool_result") openTools.delete(event.data.tool_use_id);
+      else if (event.type === "requires_action") openAsks.set(event.data.ask_id, event.data);
+      else if (event.type === "action.resolved") {
+        openAsks.delete(event.data.ask_id);
+        untaken.delete(event.data.ask_id);
+      }
+    };
+
+    const end = (status: ThreadRunOutcome["status"]): void => {
+      if (ended) return;
+      ended = true;
+      unsubscribe();
+      input.signal?.removeEventListener("abort", onAbort);
+      state.followed = false;
+      // Parked: the next run reads on from here. Ended: there is nothing left to read.
+      state.followedTo = status === "requires_action" ? last : null;
+      settle({
+        status,
+        asks: status === "requires_action" ? [...openAsks.values()] : [],
+        text: lastText,
+        ...(usage === undefined ? {} : { usage }),
+        ...(error === undefined ? {} : { error }),
+      });
+      wake?.();
+    };
+
+    const take = (event: LiveSessionEvent): void => {
+      if (ended) return;
+      if (!isEphemeralEvent(event)) {
+        if (event.seq <= last) return;
+        last = event.seq;
+        track(event);
+      }
+      ready.push(event);
+      wake?.();
+      if (isEphemeralEvent(event)) return;
+      switch (event.type) {
+        case "turn.started":
+          turnKnown(event.data.turn_id);
+          return;
+        case "agent.message":
+          lastText = event.data.text;
+          return;
+        case "session.error":
+          error = { code: event.data.code, message: event.data.message };
+          return;
+        case "turn.terminal":
+          stopReason = event.data.stop_reason;
+          usage = event.data.usage;
+          return;
+        case "session.status":
+          if (event.data.status === "idle" && state.queue.length === 0) {
+            return end(
+              stopReason === "error" ? "failed" : stopReason === "interrupted" ? "interrupted" : stopReason === "budget_reached" ? "budget_reached" : "completed",
+            );
+          }
+          break;
+        case "agent.tool_result":
+          break;
+        default:
+          return;
+      }
+      // Parked: every ask made has been said, and every call still running waits on one, so nothing more happens until
+      // the caller answers.
+      const allSaid = [...state.pendingAsks.keys()].every((id) => openAsks.has(id));
+      if (untaken.size === 0 && openAsks.size > 0 && allSaid && openTools.size <= openAsks.size) end("requires_action");
+    };
+
+    // Follow live before reading the store, so nothing falls between the two; `take` drops what comes twice.
+    let live: LiveSessionEvent[] | null = [];
+    const unsubscribe = runtime.subscribe(
+      threadId,
+      (event) => (live === null ? take(event) : live.push(event)),
+      input.coalesceMs === undefined ? undefined : { coalesceMs: input.coalesceMs },
+    );
+    const onAbort = () => void runtime.interrupt(threadId);
+    try {
+      if (continues) {
+        for (const event of await store.getEventsAfter(threadId, state.turnStartSeq)) {
+          if (event.seq > from) take(event);
+          else {
+            track(event);
+            if (event.type === "turn.started") turnKnown(event.data.turn_id);
+            else if (event.type === "agent.message") lastText = event.data.text;
+          }
+        }
+      }
+      for (const event of live) take(event);
+      live = null;
+
+      input.signal?.addEventListener("abort", onAbort, { once: true });
+      if (!ended) {
+        // Before the answers: a message sent with them reaches the turn they resume.
+        if (text !== undefined) await admit(threadId, state, text, { ...input, historyReplaced, mode: state.running ? "steer" : "follow_up" });
+        for (const reply of input.replies ?? []) runtime.reply(threadId, reply);
+        if (input.signal?.aborted) onAbort();
+        // The thread's turns stopped without saying how: its store failed, or it was deleted.
+        void state.drainPromise?.then(() => {
+          error ??= { code: "turn_failed", message: `Thread ${threadId} stopped before its turn ended.` };
+          turnKnown("");
+          end("failed");
+        });
+      }
+    } catch (failure) {
+      unsubscribe();
+      input.signal?.removeEventListener("abort", onAbort);
+      throw failure;
+    }
+
+    return {
+      threadId,
+      turnId: await turn,
+      outcome,
+      events: {
+        async *[Symbol.asyncIterator]() {
+          try {
+            for (;;) {
+              while (ready.length > 0) yield ready.shift()!;
+              if (ended) return;
+              await new Promise<void>((resolve) => (wake = resolve));
+              wake = undefined;
+            }
+          } finally {
+            if (!ended) {
+              ended = true;
+              unsubscribe();
+              input.signal?.removeEventListener("abort", onAbort);
+              state.followed = false;
+              state.followedTo = last;
+              leave(new CavemanError("run_left", `Stopped following thread ${threadId} before its run ended.`));
+            }
+          }
+        },
+      },
+    };
   };
 
   const runtime: ThreadRuntime = {
@@ -582,7 +932,14 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
     },
 
     getQueue(threadId: string): ReadonlyArray<QueuedMessage> {
-      return [...(threads.get(threadId)?.queue ?? [])];
+      return (threads.get(threadId)?.queue ?? []).map(({ inputId, text, mode, model, interactionMode, createdAt }) => ({
+        inputId,
+        text,
+        mode,
+        ...(model === undefined ? {} : { model }),
+        ...(interactionMode === undefined ? {} : { interactionMode }),
+        createdAt,
+      }));
     },
 
     async send(threadId: string, text: string, opts: SendMessageOptions = {}): Promise<SendMessageReceipt> {
@@ -594,27 +951,7 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       if (!thread) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
       const state = await ensureActive(threadId);
       if (state.deleted) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
-      const inputId = `in_${randomUUID().slice(0, 12)}`;
-      const mode = opts.mode ?? "follow_up";
-      const item: QueuedMessage = {
-        inputId,
-        text: trimmed,
-        mode,
-        ...(opts.model === undefined ? {} : { model: opts.model }),
-        ...(opts.interactionMode === undefined ? {} : { interactionMode: opts.interactionMode }),
-        createdAt: new Date().toISOString(),
-      };
-      const queued = state.running;
-      state.queue.push(item);
-      if (queued) {
-        await emitDurable(threadId, state, "turn.queued", {
-          input_id: inputId,
-          text: trimmed,
-          mode,
-        });
-      }
-      drainQueue(threadId, state);
-      return { inputId, queued, mode };
+      return admit(threadId, state, trimmed, opts);
     },
 
     async sendAndWait(threadId: string, text: string, opts: SendMessageOptions = {}): Promise<BackendTurnOutcome> {
@@ -666,13 +1003,19 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       await backend.abortThread?.(threadId);
     },
 
-    resolveApproval(threadId: string, askId: string, decision: "allow" | "deny", message?: string): boolean {
-      const state = threads.get(threadId);
-      const pending = state?.pendingAsks.get(askId);
-      if (!state || !pending || pending.kind !== "approval") return false;
-      state.pendingAsks.delete(askId);
-      pending.resolve({ decision, ...(message === undefined ? {} : { message }) });
+    getOpenAsks(threadId: string): ReadonlyArray<Ask> {
+      return [...(threads.get(threadId)?.pendingAsks.values() ?? [])].map(({ ask }) => ask);
+    },
+
+    reply(threadId: string, reply: AskReply): boolean {
+      const pending = threads.get(threadId)?.pendingAsks.get(reply.ask_id);
+      if (pending === undefined || REPLY_TYPE[pending.ask.kind] !== reply.type) return false;
+      pending.settle(reply, "caller");
       return true;
+    },
+
+    resolveApproval(threadId: string, askId: string, decision: "allow" | "deny", message?: string): boolean {
+      return runtime.reply(threadId, { type: "user.approval", ask_id: askId, decision, ...(message === undefined ? {} : { message }) });
     },
 
     answerQuestion(
@@ -680,12 +1023,54 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       askId: string,
       answer: { readonly text: string; readonly answers?: Readonly<Record<string, string | ReadonlyArray<string>>> },
     ): boolean {
-      const state = threads.get(threadId);
-      const pending = state?.pendingAsks.get(askId);
-      if (!state || !pending || pending.kind !== "question") return false;
-      state.pendingAsks.delete(askId);
-      pending.resolve({ text: answer.text, answers: answer.answers ?? {} });
-      return true;
+      return runtime.reply(threadId, { type: "user.answer", ask_id: askId, text: answer.text, answers: answer.answers ?? {} });
+    },
+
+    async run(threadId: string, input: ThreadRunInput): Promise<ThreadRun> {
+      const text = input.text?.trim() || undefined;
+      const replies = input.replies ?? [];
+      if (text === undefined && replies.length === 0) throw new CavemanError("input_invalid", "A run needs a message or an answer.");
+      if (input.clientTools !== undefined) assertClientTools(input.clientTools);
+      if (!(await store.getThread(threadId))) await runtime.createThread({ id: threadId, ...(input.model === undefined ? {} : { model: input.model }) });
+      const state = await ensureActive(threadId);
+      // A stopped turn takes a moment to end; a message sent right after a stop waits for it.
+      if (state.abortController?.signal.aborted) await state.drainPromise;
+      if (state.followed) throw new CavemanError("thread_busy", `Another run is following thread ${threadId}.`);
+
+      const asks = runtime.getOpenAsks(threadId);
+      const answered = new Map(replies.map((reply) => [reply.ask_id, reply]));
+      const unanswered = asks.filter((ask) => !answered.has(ask.ask_id));
+      if (unanswered.length > 0) {
+        throw new CavemanError("asks_open", `Thread ${threadId} waits on an answer to ${unanswered.map((ask) => ask.ask_id).join(", ")}.`);
+      }
+      const mismatched = asks.find((ask) => REPLY_TYPE[ask.kind] !== answered.get(ask.ask_id)!.type);
+      if (mismatched !== undefined) {
+        throw new CavemanError("input_invalid", `Ask ${mismatched.ask_id} takes a ${REPLY_TYPE[mismatched.kind]}.`);
+      }
+      if (text !== undefined && state.running && asks.length === 0) {
+        throw new CavemanError("thread_busy", `Thread ${threadId} is running a turn.`);
+      }
+      // An ask that expired while no one followed: its turn went on, and this run says how.
+      const unseen = state.followedTo !== null;
+      if (text === undefined && asks.length === 0 && !unseen) {
+        throw new CavemanError("ask_not_open", `Thread ${threadId} waits on none of ${[...answered.keys()].join(", ")}.`);
+      }
+
+      state.followed = true;
+      let historyReplaced = false;
+      try {
+        if (input.history !== undefined && text !== undefined && !state.running) {
+          const known = historyOf(await store.getEventsAfter(threadId, 0));
+          if (!sameConversation(known, input.history)) {
+            historyReplaced = true;
+            await emitDurable(threadId, state, "thread.history_replaced", { messages: input.history });
+          }
+        }
+        return await followRun(threadId, state, input, text, asks, unseen, historyReplaced);
+      } catch (failure) {
+        state.followed = false;
+        throw failure;
+      }
     },
 
     async decidePlan(
@@ -757,19 +1142,7 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
     ): () => void {
       let state = threads.get(threadId);
       if (!state) {
-        state = {
-          initialized: false,
-          deleted: false,
-          running: false,
-          seq: 0,
-          deltaSeq: 0,
-          currentTurnId: null,
-          abortController: null,
-          queue: [],
-          pendingAsks: new Map(),
-          subscribers: new Set(),
-          drainPromise: null,
-        };
+        state = newThreadState(false, 0);
         threads.set(threadId, state);
       }
       const coalescer = new LiveEventCoalescer({
@@ -832,6 +1205,46 @@ function isWorktreeEnv(env: ExecEnv): env is WorktreeEnv {
   );
 }
 
+/** Someone has to see the ask and decide; the Gate's own five minutes suit a policy service. */
+const THREAD_GATE_TIMEOUT_MS = 60 * 60_000;
+
+/** Decides a gated call by asking the thread's caller. A call outside a turn has no one to ask and is refused. */
+const threadGateProvider = (active: () => BackendTurnContext | null, timeoutMs: number): GateProvider => ({
+  requestApproval: async (request, signal) => {
+    const ctx = active();
+    if (ctx === null) return { gateId: request.gateId, status: "denied", reason: "No turn is running to ask in." };
+    const { decision, message } = await ctx.requestApproval(
+      {
+        name: request.tool,
+        question: request.summary,
+        input: request.input,
+        ...(request.parentId === undefined ? { tool_use_id: request.callId } : {}),
+        expires_at: new Date(Date.now() + timeoutMs).toISOString(),
+      },
+      signal === undefined ? {} : { signal },
+    );
+    return {
+      gateId: request.gateId,
+      status: decision === "allow" ? "approved" : "denied",
+      ...(message === undefined ? {} : { reason: message }),
+    };
+  },
+});
+
+/** A caller's tool as the harness runs it: the call parks the turn, and the caller's result is the call's. */
+const clientHarnessTool = (tool: ClientTool, active: () => BackendTurnContext | null): HarnessTool => ({
+  name: tool.name,
+  label: tool.name,
+  description: tool.description,
+  parameters: tool.input_schema as any,
+  execute: async (id: string, input: unknown) => {
+    const ctx = active();
+    if (ctx === null) throw new CavemanError("interrupted", "No turn is running.");
+    const { content, isError } = await ctx.requestTool({ name: tool.name, input, tool_use_id: id });
+    return { content: [{ type: "text" as const, text: content }], details: {}, isError };
+  },
+});
+
 /**
  * Built-in host-agnostic in-process backend powered by `@caveman-ai/harness`:
  * supports LocalEnv, WorktreeEnv (with automatic checkpoints & rollback),
@@ -846,6 +1259,10 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
     provider: string;
     loadoutName: string;
     turnCount: number;
+    clientToolsKey: string;
+    clientTools: ReadonlyArray<ClientTool>;
+    /** Over every turn of the thread. */
+    usage: Usage;
     activeCtx: BackendTurnContext | null;
   }
 
@@ -898,33 +1315,40 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
     const baseGate = options.agent?.gate;
     const overrideGate = options.gate;
     const mergedRules = [...surface.gateRules, ...(baseGate?.rules ?? []), ...(overrideGate?.rules ?? [])];
+    const { entry } = params;
     const mergedProvider = options.gateProvider ?? overrideGate?.provider ?? baseGate?.provider;
     const requireAll = overrideGate?.requireAll ?? baseGate?.requireAll ?? false;
+    const gateTimeoutMs = overrideGate?.timeoutMs ?? baseGate?.timeoutMs ?? THREAD_GATE_TIMEOUT_MS;
     const gate: GateConfig | undefined =
       mergedRules.length > 0 || requireAll || mergedProvider !== undefined
         ? {
             ...(baseGate ?? {}),
             ...(overrideGate ?? {}),
-            ...(mergedProvider === undefined ? {} : { provider: mergedProvider }),
+            timeoutMs: gateTimeoutMs,
+            // With no provider of its own, a gated call asks whoever is on the other end of the thread.
+            provider: mergedProvider ?? threadGateProvider(() => entry.activeCtx, gateTimeoutMs),
             rules: mergedRules,
             requireAll,
           }
         : undefined;
 
-    const declaredToolNames = new Set(surface.tools.map((t) => t.name));
+    const tools = [...surface.tools, ...entry.clientTools.map((tool) => clientHarnessTool(tool, () => entry.activeCtx))];
+    const names = tools.map((t) => t.name);
+    const twice = names.find((name, i) => names.indexOf(name) !== i);
+    if (twice !== undefined) throw new CavemanError("input_invalid", `Caller tool "${twice}" has the name of one of the agent's own tools.`);
+    const declaredToolNames = new Set(names);
     const seedMessages =
       params.initialMessages && params.initialMessages.length > 0
         ? portableMessages(params.initialMessages, declaredToolNames)
         : undefined;
 
-    const { entry } = params;
     return new HarnessSession({
       env: params.env,
       loadout: params.loadout,
       model: params.model,
       stream: params.stream,
       instructions: surface.instructions,
-      tools: surface.tools,
+      tools,
       ...(seedMessages === undefined ? {} : { messages: seedMessages }),
       ...(gate === undefined ? {} : { gate }),
       ...(disallowed.size === 0
@@ -953,7 +1377,7 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
             plan: proposal.planMarkdown,
           });
         },
-        askUserQuestion: async (questions) => {
+        askUserQuestion: async (questions, _signal, call) => {
           const ctx = entry.activeCtx;
           if (!ctx) return [];
           const structured: StructuredQuestion[] = questions.map((q) => ({
@@ -968,6 +1392,7 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
             question: first?.question ?? "Please answer the pending questions.",
             ...(first?.options === undefined ? {} : { options: first.options.map((o) => o.label) }),
             questions: structured,
+            tool_use_id: call.id,
           });
           return questions.map((q) => {
             const val = res.answers[q.id];
@@ -995,35 +1420,47 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
     });
   };
 
-  const getOrCreateEntry = async (
-    thread: ThreadRecord,
-    modelSpec: string | HarnessModel,
-    priorMessages: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly text: string }>,
-  ): Promise<LiveEntry> => {
+  const getOrCreateEntry = async (ctx: BackendTurnContext, modelSpec: string | HarnessModel): Promise<LiveEntry> => {
+    const { thread } = ctx;
     const { model, stream, modelKey, provider } = resolveModelAndStream(modelSpec);
     const loadout = selectLoadout(model);
     const loadoutName = String((loadout as any).name ?? "default");
     const existing = sessions.get(thread.id);
+    const toolsKey = clientToolsKey(ctx.clientTools);
+    // Conversation history of a forked, restarted or replaced thread, from its durable turns.
+    const told = ctx.priorMessages.map((m) =>
+      m.role === "user"
+        ? { role: "user", content: [{ type: "text", text: m.text }], timestamp: Date.now() }
+        : { role: "assistant", content: [{ type: "text", text: m.text }], stopReason: "stop", timestamp: Date.now() },
+    );
 
     if (existing) {
-      if (existing.modelKey === modelKey) return existing;
-      if (existing.provider === provider && existing.loadoutName === loadoutName) {
+      const sameSurface = existing.provider === provider && existing.loadoutName === loadoutName && existing.clientToolsKey === toolsKey && !ctx.historyReplaced;
+      if (sameSurface) {
         // Same provider & tool surface: switch model in place preserving full prompt-cache conversation state.
-        existing.session.setModel(model);
+        if (existing.modelKey !== modelKey) existing.session.setModel(model);
         existing.modelKey = modelKey;
         return existing;
       }
-      // Cross-provider or loadout switch: rebuild HarnessSession preserving portableMessages and keeping the SAME env!
+      // Another provider, tool surface or history: rebuild HarnessSession, keeping the SAME env!
       existing.session.pauseKeepAlive();
-      const carried = existing.session.messages;
-      existing.session = buildSession({
-        entry: existing,
-        env: existing.env,
-        model,
-        stream,
-        loadout,
-        initialMessages: carried,
-      });
+      const carried = ctx.historyReplaced ? told : existing.session.messages;
+      const before = { clientTools: existing.clientTools, clientToolsKey: existing.clientToolsKey };
+      existing.clientTools = sortedClientTools(ctx.clientTools);
+      existing.clientToolsKey = toolsKey;
+      try {
+        existing.session = buildSession({
+          entry: existing,
+          env: existing.env,
+          model,
+          stream,
+          loadout,
+          initialMessages: carried,
+        });
+      } catch (failure) {
+        Object.assign(existing, before);
+        throw failure;
+      }
       existing.modelKey = modelKey;
       existing.provider = provider;
       existing.loadoutName = loadoutName;
@@ -1041,25 +1478,13 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
       provider,
       loadoutName,
       turnCount: 0,
+      clientToolsKey: toolsKey,
+      clientTools: sortedClientTools(ctx.clientTools),
+      usage: ZERO_USAGE,
       activeCtx: null,
     };
 
-    // Hydrate conversation history for forked or restarted threads from durable ThreadStore turns.
-    const initialMessages =
-      priorMessages.length > 0
-        ? priorMessages.map((m) =>
-            m.role === "user"
-              ? { role: "user", content: [{ type: "text", text: m.text }], timestamp: Date.now() }
-              : {
-                  role: "assistant",
-                  content: [{ type: "text", text: m.text }],
-                  stopReason: "stop",
-                  timestamp: Date.now(),
-                },
-          )
-        : undefined;
-
-    entry.session = buildSession({ entry, env, model, stream, loadout, initialMessages });
+    entry.session = buildSession({ entry, env, model, stream, loadout, initialMessages: told });
     sessions.set(thread.id, entry);
     return entry;
   };
@@ -1076,6 +1501,7 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
       steering: true,
       checkpoints: true,
       cloud_hosted: false,
+      client_tools: true,
     },
     ...(options.models === undefined ? {} : { models: options.models }),
 
@@ -1093,7 +1519,7 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
         throw new CavemanError("model_missing", "No model or ParetoRouter configured on createInProcessBackend.");
       }
 
-      const entry = await getOrCreateEntry(ctx.thread, chosenModelSpec, ctx.priorMessages);
+      const entry = await getOrCreateEntry(ctx, chosenModelSpec);
       entry.activeCtx = ctx;
       entry.turnCount += 1;
 
@@ -1111,9 +1537,13 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
       }
 
       const pendingDurable: Promise<void>[] = [];
-      const enqueueDurable = (type: SessionEvent["type"], data: unknown) => {
-        pendingDurable.push((ctx.emitDurable as (t: SessionEvent["type"], d: unknown) => Promise<void>)(type, data));
-      };
+      const translator = createHarnessEventTranslator({
+        turnId: ctx.turnId,
+        emit: (type, data) => {
+          pendingDurable.push((ctx.emitDurable as (t: SessionEvent["type"], d: unknown) => Promise<void>)(type, data));
+        },
+        emitDelta: ctx.emitDelta as (type: EphemeralDeltaEvent["type"], data: unknown) => void,
+      });
 
       try {
         const outcome = await entry.session.runTurn(ctx.text, {
@@ -1122,91 +1552,14 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
           interactionMode: ctx.interactionMode,
           ...(ctx.developerContext === undefined ? {} : { developerContext: ctx.developerContext }),
           ...(ctx.systemContext === undefined ? {} : { systemContext: ctx.systemContext }),
-          onEvent: (ev: HarnessSessionEvent) => {
-            if (ev.type === "gate_requested") {
-              enqueueDurable("gate.requested", {
-                gate_id: ev.request.gateId,
-                tool: ev.request.tool,
-                action: ev.request.action,
-                risk: ev.request.risk,
-                summary: ev.request.summary,
-                input: ev.request.input,
-              });
-              return;
-            }
-            if (ev.type === "gate_decided") {
-              enqueueDurable("gate.decided", {
-                gate_id: ev.decision.gateId,
-                tool: ev.request.tool,
-                status: ev.decision.status,
-                ...(ev.decision.reason === undefined ? {} : { reason: ev.decision.reason }),
-                ...(ev.decision.decidedBy === undefined ? {} : { decided_by: ev.decision.decidedBy }),
-              });
-              return;
-            }
-            if (ev.type !== "pi") return;
-            const pe = ev.event;
-            if (pe.type === "message_update") {
-              const ae = (pe as any).assistantMessageEvent;
-              if (ae?.type === "text_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
-                ctx.emitDelta("agent.message.delta", { delta: ae.delta, turn_id: ctx.turnId });
-              } else if (ae?.type === "thinking_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
-                ctx.emitDelta("agent.thinking.delta", { delta: ae.delta, turn_id: ctx.turnId });
-              }
-            } else if (pe.type === "tool_execution_start") {
-              enqueueDurable("agent.tool_use", {
-                id: String(pe.toolCallId ?? ""),
-                name: String(pe.toolName ?? ""),
-                input: pe.args,
-                turn_id: ctx.turnId,
-              });
-            } else if (pe.type === "tool_execution_update") {
-              const delta = (pe.partialResult as any)?.details?.delta;
-              if (typeof delta === "string" && delta.length > 0) {
-                ctx.emitDelta("agent.tool_output.delta", {
-                  tool_use_id: String(pe.toolCallId ?? ""),
-                  delta,
-                  stream: "combined",
-                });
-              }
-            } else if (pe.type === "tool_execution_end") {
-              enqueueDurable("agent.tool_result", {
-                tool_use_id: String(pe.toolCallId ?? ""),
-                is_error: Boolean(pe.isError),
-                output: pe.result,
-                turn_id: ctx.turnId,
-              });
-            } else if (pe.type === "message_end" && (pe.message as any)?.role === "assistant") {
-              const blocks = Array.isArray((pe.message as any).content) ? (pe.message as any).content : [];
-              const thinking = blocks
-                .filter((b: any) => b?.type === "thinking" && typeof b.thinking === "string")
-                .map((b: any) => b.thinking)
-                .join("\n")
-                .trim();
-              if (thinking) {
-                enqueueDurable("agent.thinking", { text: thinking, turn_id: ctx.turnId });
-              }
-              const text = blocks
-                .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-                .map((b: any) => b.text)
-                .join("")
-                .trim();
-              if (text) {
-                enqueueDurable("agent.message", { text, turn_id: ctx.turnId });
-              }
-            }
-          },
+          onEvent: translator.push,
         });
 
         await Promise.all(pendingDurable);
 
-        const usage: Usage = {
-          input_tokens: outcome.usage.input,
-          output_tokens: outcome.usage.output,
-          cache_read_tokens: outcome.usage.cacheRead,
-          cost_usd: outcome.usage.costUsd ?? 0,
-        };
-        await ctx.emitDurable("session.usage", usage);
+        const usage = usageOfTurn(outcome.usage);
+        entry.usage = addUsage(entry.usage, usage);
+        await ctx.emitDurable("session.usage", entry.usage);
 
         const stopReason: StopReason = ctx.signal.aborted
           ? "interrupted"
@@ -1270,8 +1623,10 @@ export interface CloudBackendOptions {
   readonly cloudUrl?: string;
   /** Published agent ref (`name` or `agt_...`) or inline `AgentDefinition`. */
   readonly agent?: string | AgentDefinition;
+  /** A live deployment's name or id: threads run its live revision. Instead of `agent`. */
+  readonly deployment?: string;
   /** Repository slug (`owner/name`) for Cloud sessions. */
-  readonly repo: string;
+  readonly repo?: string;
   readonly baseBranch?: string;
   readonly model?: string;
   readonly budgetUsd?: number;
@@ -1285,6 +1640,9 @@ export interface CloudBackendOptions {
  * `useThread()` frontend drive hosted Cloud sessions seamlessly.
  */
 export function createCloudBackend(options: CloudBackendOptions): ThreadBackend {
+  if (options.deployment !== undefined && (options.agent !== undefined || options.model !== undefined)) {
+    throw new CavemanError("usage", "A deployment brings its own agent and model; pass deployment alone.");
+  }
   const client = new Agents({
     controlURL: options.cloudUrl ?? "https://api.caveman.so",
     apiKey: options.apiKey,
@@ -1308,7 +1666,8 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
           : publishedAgentOf(options.agent);
     const transport = await startCloud(client, {
       agent,
-      repo: options.repo,
+      ...(options.deployment === undefined ? {} : { deployment: options.deployment }),
+      ...(options.repo === undefined ? {} : { repo: options.repo }),
       task: firstTask,
       ...(options.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
       ...(model ?? options.model ? { model: model ?? options.model } : {}),
@@ -1330,14 +1689,20 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
       .map((t) => [t.name, t] as const),
   );
 
-  const formatForkContext = (prior: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly text: string }>, nextTask: string): string => {
+  const withContext = (heading: string, prior: ReadonlyArray<HistoryMessage>, nextTask: string): string => {
     if (prior.length === 0) return nextTask;
     const excerpt = prior
       .slice(-16)
       .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.text.slice(0, 1200)}`)
       .join("\n\n");
-    return `Prior conversation context (forked thread):\n${excerpt}\n\n---\nCurrent request:\n${nextTask}`;
+    return `${heading}:\n${excerpt}\n\n---\nCurrent request:\n${nextTask}`;
   };
+
+  /** A Cloud session keeps its computer and cannot be rewound, so the message says what the conversation is now. */
+  const retell = (prior: ReadonlyArray<HistoryMessage>, nextTask: string): string =>
+    prior.length === 0
+      ? `Earlier messages were withdrawn. Start again from this request:\n${nextTask}`
+      : withContext("Earlier messages were edited. The conversation now reads", prior, nextTask);
 
   return {
     name: "caveman-cloud",
@@ -1360,11 +1725,11 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
       let mailAccepted = false;
 
       if (!handle) {
-        const firstTask = formatForkContext(ctx.priorMessages, ctx.text);
+        const firstTask = withContext("Prior conversation context (forked thread)", ctx.priorMessages, ctx.text);
         handle = await startHandle(ctx.thread, firstTask, ctx.model);
         mailAccepted = true;
       } else {
-        expectedMailId = await handle.transport.message(ctx.text);
+        expectedMailId = await handle.transport.message(ctx.historyReplaced ? retell(ctx.priorMessages, ctx.text) : ctx.text);
       }
 
       const onAbort = () => {
@@ -1374,6 +1739,7 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
 
       let lastMessage = "";
       let stopReason: StopReason = "end_turn";
+      const usageBefore = handle.lastUsage;
 
       try {
         for (;;) {
@@ -1390,7 +1756,7 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
           } else if (ev.type === "session.error" && expectedMailId && ev.data.input_id === expectedMailId) {
             // Cloud explicitly refused this follow-up message (no turn started): unblock immediately.
             await ctx.emitDurable("session.error", ev.data);
-            return { stopReason: "error", usage: handle.lastUsage };
+            return { stopReason: "error", usage: ZERO_USAGE };
           }
 
           if (ev.type === "agent.message") {
@@ -1410,6 +1776,15 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
                 continue;
               }
               const handler = inlineTools.get(ask.name);
+              if (!handler && ctx.clientTools.some((tool) => tool.name === ask.name)) {
+                const { content, isError } = await ctx.requestTool({
+                  name: ask.name,
+                  input: ask.input,
+                  ...(ask.tool_use_id === undefined ? {} : { tool_use_id: ask.tool_use_id }),
+                });
+                await handle.transport.send({ type: "user.tool_result", ask_id: ask.ask_id, content, is_error: isError });
+                continue;
+              }
               if (!handler) {
                 await handle.transport.send({
                   type: "user.tool_result",
@@ -1438,12 +1813,8 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
               continue;
             }
             if (ask.kind === "approval") {
-              const decision = await ctx.requestApproval({
-                ...(ask.question === undefined ? {} : { question: ask.question }),
-                ...(ask.name === undefined ? {} : { name: ask.name }),
-                ...(ask.input === undefined ? {} : { input: ask.input }),
-                ...(ask.options === undefined ? {} : { options: ask.options }),
-              });
+              const { ask_id: _id, kind: _kind, ...approval } = ask;
+              const decision = await ctx.requestApproval(approval);
               await handle.transport.send({
                 type: "user.approval",
                 ask_id: ask.ask_id,
@@ -1453,11 +1824,8 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
               continue;
             }
             if (ask.kind === "question") {
-              const ans = await ctx.requestQuestion({
-                question: ask.question,
-                ...(ask.options === undefined ? {} : { options: ask.options }),
-                ...(ask.questions === undefined ? {} : { questions: ask.questions }),
-              });
+              const { ask_id: _id, kind: _kind, ...question } = ask;
+              const ans = await ctx.requestQuestion(question);
               await handle.transport.send({
                 type: "user.answer",
                 ask_id: ask.ask_id,
@@ -1490,7 +1858,7 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
         ctx.signal.removeEventListener("abort", onAbort);
       }
 
-      return { stopReason, text: lastMessage, usage: handle.lastUsage };
+      return { stopReason, text: lastMessage, usage: usageSince(usageBefore, handle.lastUsage) };
     },
 
     async abortThread(threadId: string) {
