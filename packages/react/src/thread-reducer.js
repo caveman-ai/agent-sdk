@@ -98,6 +98,25 @@ export function reduceThreadEvent(prev, event) {
       return { ...base, messages, queue };
     }
 
+    case "thread.history_replaced": {
+      const list = Array.isArray(data.messages) ? data.messages : [];
+      return {
+        ...base,
+        messages: list.map((m, idx) => ({
+          id: `h_${seq ?? 0}_${idx}`,
+          role: m?.role === "assistant" ? "assistant" : "user",
+          text: String(m?.text ?? ""),
+          createdAt: event.created_at,
+          optimistic: false,
+        })),
+        workGroups: [],
+        uiBlocks: [],
+        streamingText: "",
+        streamingThinking: "",
+        streamingToolArgs: {},
+      };
+    }
+
     case "turn.queued": {
       const inputId = String(data.input_id ?? "");
       if (!inputId || base.queue.some((q) => q.inputId === inputId)) return base;
@@ -333,6 +352,17 @@ export function reduceThreadEvent(prev, event) {
         return next;
       }
       return base;
+    }
+
+    case "action.resolved": {
+      const closes = (ask) => ask !== null && ask.ask_id === data.ask_id;
+      const next = {
+        ...base,
+        pendingApproval: closes(base.pendingApproval) ? null : base.pendingApproval,
+        pendingQuestions: closes(base.pendingQuestions) ? null : base.pendingQuestions,
+      };
+      next.phase = computePhase(next);
+      return next;
     }
 
     case "plan.updated": {
