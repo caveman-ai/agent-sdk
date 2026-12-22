@@ -225,6 +225,8 @@ export interface ThreadViewState {
   readonly status: "connecting" | "idle" | "running" | "error";
   readonly phase: ThreadPhase;
   readonly hasMoreBefore: boolean;
+  /** The conversation was edited: nothing from before its first message here belongs to it. */
+  readonly historyReplaced: boolean;
   readonly oldestSeq: number | null;
   readonly newestSeq: number | null;
   readonly messages: readonly ThreadMessage[];
@@ -233,6 +235,9 @@ export interface ThreadViewState {
   readonly streamingToolArgs: Readonly<Record<string, ThreadStreamingToolArgs>>;
   readonly uiBlocks: readonly ThreadUiBlock[];
   readonly workGroups: readonly ThreadWorkGroup[];
+  /** Every approval and question that waits on an answer. */
+  readonly openAsks: readonly Record<string, any>[];
+  /** The last approval asked that still waits. */
   readonly pendingApproval: Record<string, any> | null;
   readonly pendingQuestions: Record<string, any> | null;
   readonly proposedPlan: ThreadProposedPlan | null;

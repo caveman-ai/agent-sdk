@@ -12,6 +12,8 @@ export const THREAD_INITIAL_STATE = Object.freeze({
   status: "connecting",
   phase: "idle",
   hasMoreBefore: false,
+  /** The conversation was edited: nothing from before its first message here belongs to it. */
+  historyReplaced: false,
   oldestSeq: null,
   newestSeq: null,
   messages: [],
@@ -20,6 +22,8 @@ export const THREAD_INITIAL_STATE = Object.freeze({
   streamingToolArgs: {},
   uiBlocks: [],
   workGroups: [],
+  /** Every approval and question that waits on an answer; the pending ones are the last of each. */
+  openAsks: [],
   pendingApproval: null,
   pendingQuestions: null,
   proposedPlan: null,
@@ -49,6 +53,18 @@ function summarizeTasks(steps, explanation) {
 }
 
 /** Fold one durable SessionEvent or EphemeralDeltaEvent into immutable ThreadViewState. */
+function withAsks(state, openAsks) {
+  const last = (kind) => openAsks.findLast((ask) => ask.kind === kind) ?? null;
+  const next = { ...state, openAsks, pendingApproval: last("approval"), pendingQuestions: last("question") };
+  next.phase = computePhase(next);
+  return next;
+}
+
+/** An ask has its answer: the next one that waits, if any, is pending. Pure. */
+export function closeAsk(state, askId) {
+  return withAsks(state, state.openAsks.filter((ask) => ask.ask_id !== askId));
+}
+
 export function reduceThreadEvent(prev, event) {
   if (!event || typeof event.type !== "string") return prev;
 
@@ -102,6 +118,8 @@ export function reduceThreadEvent(prev, event) {
       const list = Array.isArray(data.messages) ? data.messages : [];
       return {
         ...base,
+        historyReplaced: true,
+        hasMoreBefore: false,
         messages: list.map((m, idx) => ({
           id: `h_${seq ?? 0}_${idx}`,
           role: m?.role === "assistant" ? "assistant" : "user",
@@ -159,6 +177,7 @@ export function reduceThreadEvent(prev, event) {
         streamingThinking: "",
         streamingToolArgs: {},
         uiBlocks,
+        openAsks: [],
         pendingApproval: null,
         pendingQuestions: null,
         usage: data.usage ?? base.usage,
@@ -340,30 +359,11 @@ export function reduceThreadEvent(prev, event) {
       return { ...base, workGroups: next };
     }
 
-    case "requires_action": {
-      if (data.kind === "approval") {
-        const next = { ...base, pendingApproval: data };
-        next.phase = computePhase(next);
-        return next;
-      }
-      if (data.kind === "question") {
-        const next = { ...base, pendingQuestions: data };
-        next.phase = computePhase(next);
-        return next;
-      }
-      return base;
-    }
+    case "requires_action":
+      return data.kind === "approval" || data.kind === "question" ? withAsks(base, [...base.openAsks, data]) : base;
 
-    case "action.resolved": {
-      const closes = (ask) => ask !== null && ask.ask_id === data.ask_id;
-      const next = {
-        ...base,
-        pendingApproval: closes(base.pendingApproval) ? null : base.pendingApproval,
-        pendingQuestions: closes(base.pendingQuestions) ? null : base.pendingQuestions,
-      };
-      next.phase = computePhase(next);
-      return next;
-    }
+    case "action.resolved":
+      return closeAsk(base, data.ask_id);
 
     case "plan.updated": {
       return { ...base, tasks: summarizeTasks(data.steps, data.explanation) };
@@ -467,12 +467,14 @@ export function hydrateThreadSnapshot(snapshot) {
   for (const ev of snapshot.events ?? []) {
     state = reduceThreadEvent(state, ev);
   }
-  state.hasMoreBefore = Boolean(snapshot.hasMoreBefore);
+  state.hasMoreBefore = Boolean(snapshot.hasMoreBefore) && !state.historyReplaced;
   return state;
 }
 
 /** Prepend older durable events returned by `GET /threads/:id/history?beforeSeq=...`. Pure. */
 export function prependThreadHistory(current, page) {
+  // Asked for before the conversation was edited.
+  if (current.historyReplaced) return { ...current, hasMoreBefore: false };
   const olderEvents = Array.isArray(page.events) ? page.events : [];
   if (olderEvents.length === 0) {
     return { ...current, hasMoreBefore: Boolean(page.hasMoreBefore) };
@@ -495,7 +497,8 @@ export function prependThreadHistory(current, page) {
     messages: [...prependedMessages, ...current.messages],
     workGroups: [...prependedWork, ...current.workGroups],
     uiBlocks: [...prependedUiBlocks, ...current.uiBlocks],
-    hasMoreBefore: Boolean(page.hasMoreBefore),
+    historyReplaced: olderState.historyReplaced,
+    hasMoreBefore: Boolean(page.hasMoreBefore) && !olderState.historyReplaced,
     oldestSeq: page.oldestSeq ?? olderState.oldestSeq ?? current.oldestSeq,
   };
 }
