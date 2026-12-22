@@ -9,6 +9,7 @@ import { runGatedRefund } from "../02-tools-and-gates.ts";
 import { runHarnessSession } from "../03-harness-session.ts";
 import { buildTriageArtifact } from "../04-deterministic-build.ts";
 import { gradeSupportRun } from "../05-evals-and-graders.ts";
+import { createBillingServer } from "../06-serve-protocols.ts";
 
 const FAKE_MODEL: HarnessModel = {
   id: "claude-sonnet-4-6",
@@ -147,4 +148,22 @@ test("05-evals-and-graders grades text, tool calls, arguments, and cost threshol
     cost_usd: 0.50,
   });
   assert.equal(fail.allPassed, false);
+});
+
+test("06-serve-protocols asks before a refund, over useChat's own wire", async () => {
+  const { fetch } = createBillingServer({
+    model: FAKE_MODEL,
+    stream: scriptedStream([{ toolCall: { name: "issue_refund", arguments: { id: "4411" } } }, { text: "Refunded." }]),
+  });
+  const post = async (messages: unknown[]) => {
+    const response = await fetch(new Request("http://localhost/ai-sdk", { method: "POST", body: JSON.stringify({ id: "chat-1", messages }) }));
+    const frames = (await response.text()).split("\n\n").filter((frame) => frame.startsWith("data: {"));
+    return frames.map((frame) => JSON.parse(frame.slice(6)) as Record<string, any>);
+  };
+  const user = { id: "u1", role: "user", parts: [{ type: "text", text: "Refund 4411" }] };
+  const asked = (await post([user])).find((chunk) => chunk.type === "tool-approval-request");
+  assert.equal(asked?.reason, "Refund invoice 4411?");
+  const answered = { type: "tool-issue_refund", toolCallId: asked.toolCallId, state: "approval-responded", approval: { id: asked.approvalId, approved: true } };
+  const chunks = await post([user, { id: "a1", role: "assistant", parts: [answered] }]);
+  assert.deepEqual(chunks.find((chunk) => chunk.type === "tool-output-available")?.output, { refunded: true, id: "4411" });
 });

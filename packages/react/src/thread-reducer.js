@@ -12,12 +12,18 @@ export const THREAD_INITIAL_STATE = Object.freeze({
   status: "connecting",
   phase: "idle",
   hasMoreBefore: false,
+  /** The conversation was edited: nothing from before its first message here belongs to it. */
+  historyReplaced: false,
   oldestSeq: null,
   newestSeq: null,
   messages: [],
   streamingText: "",
   streamingThinking: "",
+  streamingToolArgs: {},
+  uiBlocks: [],
   workGroups: [],
+  /** Every approval and question that waits on an answer; the pending ones are the last of each. */
+  openAsks: [],
   pendingApproval: null,
   pendingQuestions: null,
   proposedPlan: null,
@@ -47,6 +53,18 @@ function summarizeTasks(steps, explanation) {
 }
 
 /** Fold one durable SessionEvent or EphemeralDeltaEvent into immutable ThreadViewState. */
+function withAsks(state, openAsks) {
+  const last = (kind) => openAsks.findLast((ask) => ask.kind === kind) ?? null;
+  const next = { ...state, openAsks, pendingApproval: last("approval"), pendingQuestions: last("question") };
+  next.phase = computePhase(next);
+  return next;
+}
+
+/** An ask has its answer: the next one that waits, if any, is pending. Pure. */
+export function closeAsk(state, askId) {
+  return withAsks(state, state.openAsks.filter((ask) => ask.ask_id !== askId));
+}
+
 export function reduceThreadEvent(prev, event) {
   if (!event || typeof event.type !== "string") return prev;
 
@@ -96,6 +114,27 @@ export function reduceThreadEvent(prev, event) {
       return { ...base, messages, queue };
     }
 
+    case "thread.history_replaced": {
+      const list = Array.isArray(data.messages) ? data.messages : [];
+      return {
+        ...base,
+        historyReplaced: true,
+        hasMoreBefore: false,
+        messages: list.map((m, idx) => ({
+          id: `h_${seq ?? 0}_${idx}`,
+          role: m?.role === "assistant" ? "assistant" : "user",
+          text: String(m?.text ?? ""),
+          createdAt: event.created_at,
+          optimistic: false,
+        })),
+        workGroups: [],
+        uiBlocks: [],
+        streamingText: "",
+        streamingThinking: "",
+        streamingToolArgs: {},
+      };
+    }
+
     case "turn.queued": {
       const inputId = String(data.input_id ?? "");
       if (!inputId || base.queue.some((q) => q.inputId === inputId)) return base;
@@ -121,17 +160,24 @@ export function reduceThreadEvent(prev, event) {
         phase: "working",
         streamingText: "",
         streamingThinking: "",
+        streamingToolArgs: {},
         error: null,
         queue,
       };
     }
 
     case "turn.terminal": {
+      const uiBlocks = base.uiBlocks.some((b) => b.streaming)
+        ? base.uiBlocks.map((b) => (b.streaming ? { ...b, streaming: false } : b))
+        : base.uiBlocks;
       const next = {
         ...base,
         status: "idle",
         streamingText: "",
         streamingThinking: "",
+        streamingToolArgs: {},
+        uiBlocks,
+        openAsks: [],
         pendingApproval: null,
         pendingQuestions: null,
         usage: data.usage ?? base.usage,
@@ -178,11 +224,62 @@ export function reduceThreadEvent(prev, event) {
         createdAt: event.created_at,
         turnId: data.turn_id,
       };
+      const uiBlocks = base.uiBlocks.some(
+        (b) => b.streaming && (data.turn_id === undefined || b.turnId === data.turn_id),
+      )
+        ? base.uiBlocks.map((b) =>
+            b.streaming && (data.turn_id === undefined || b.turnId === data.turn_id)
+              ? { ...b, streaming: false }
+              : b,
+          )
+        : base.uiBlocks;
       return {
         ...base,
         messages: [...base.messages, nextMsg],
+        uiBlocks,
         streamingText: "",
         streamingThinking: "",
+      };
+    }
+
+    case "agent.ui.block.delta":
+    case "agent.ui.block": {
+      const id = String(data.id ?? "");
+      if (!id || typeof data.component !== "string") return base;
+      const turnId = data.turn_id;
+      const nextBlock = {
+        id,
+        component: data.component,
+        props: data.props && typeof data.props === "object" ? data.props : {},
+        streaming: event.type === "agent.ui.block.delta" ? data.streaming !== false : false,
+        fallback_markdown: String(data.fallback_markdown ?? ""),
+        ...(turnId ? { turnId } : {}),
+      };
+      const idx = base.uiBlocks.findIndex(
+        (b) => b.id === id && (b.turnId ?? "") === (turnId ?? ""),
+      );
+      const uiBlocks =
+        idx >= 0
+          ? base.uiBlocks.map((b, i) => (i === idx ? nextBlock : b))
+          : [...base.uiBlocks, nextBlock];
+      return { ...base, uiBlocks };
+    }
+
+    case "agent.tool_use.delta": {
+      const id = String(data.id ?? "");
+      const delta = String(data.delta ?? "");
+      if (!id || !delta) return base;
+      const prevEntry = base.streamingToolArgs[id];
+      return {
+        ...base,
+        streamingToolArgs: {
+          ...base.streamingToolArgs,
+          [id]: {
+            id,
+            name: typeof data.name === "string" && data.name ? data.name : prevEntry?.name ?? "tool",
+            rawArgs: (prevEntry?.rawArgs ?? "") + delta,
+          },
+        },
       };
     }
 
@@ -204,7 +301,13 @@ export function reduceThreadEvent(prev, event) {
         existing >= 0
           ? base.workGroups.map((w, idx) => (idx === existing ? { ...w, ...entry } : w))
           : [...base.workGroups, entry];
-      return { ...base, workGroups };
+      let streamingToolArgs = base.streamingToolArgs;
+      if (Object.prototype.hasOwnProperty.call(streamingToolArgs, id)) {
+        const rest = { ...streamingToolArgs };
+        delete rest[id];
+        streamingToolArgs = rest;
+      }
+      return { ...base, workGroups, streamingToolArgs };
     }
 
     case "agent.tool_output.delta": {
@@ -256,19 +359,11 @@ export function reduceThreadEvent(prev, event) {
       return { ...base, workGroups: next };
     }
 
-    case "requires_action": {
-      if (data.kind === "approval") {
-        const next = { ...base, pendingApproval: data };
-        next.phase = computePhase(next);
-        return next;
-      }
-      if (data.kind === "question") {
-        const next = { ...base, pendingQuestions: data };
-        next.phase = computePhase(next);
-        return next;
-      }
-      return base;
-    }
+    case "requires_action":
+      return data.kind === "approval" || data.kind === "question" ? withAsks(base, [...base.openAsks, data]) : base;
+
+    case "action.resolved":
+      return closeAsk(base, data.ask_id);
 
     case "plan.updated": {
       return { ...base, tasks: summarizeTasks(data.steps, data.explanation) };
@@ -372,12 +467,14 @@ export function hydrateThreadSnapshot(snapshot) {
   for (const ev of snapshot.events ?? []) {
     state = reduceThreadEvent(state, ev);
   }
-  state.hasMoreBefore = Boolean(snapshot.hasMoreBefore);
+  state.hasMoreBefore = Boolean(snapshot.hasMoreBefore) && !state.historyReplaced;
   return state;
 }
 
 /** Prepend older durable events returned by `GET /threads/:id/history?beforeSeq=...`. Pure. */
 export function prependThreadHistory(current, page) {
+  // Asked for before the conversation was edited.
+  if (current.historyReplaced) return { ...current, hasMoreBefore: false };
   const olderEvents = Array.isArray(page.events) ? page.events : [];
   if (olderEvents.length === 0) {
     return { ...current, hasMoreBefore: Boolean(page.hasMoreBefore) };
@@ -391,12 +488,17 @@ export function prependThreadHistory(current, page) {
   const prependedMessages = olderState.messages.filter((m) => !existingMsgIds.has(m.id));
   const existingWorkIds = new Set(current.workGroups.map((w) => w.id));
   const prependedWork = olderState.workGroups.filter((w) => !existingWorkIds.has(w.id));
+  const uiBlockKey = (b) => `${b.turnId ?? ""}\0${b.id}`;
+  const existingUiKeys = new Set(current.uiBlocks.map(uiBlockKey));
+  const prependedUiBlocks = olderState.uiBlocks.filter((b) => !existingUiKeys.has(uiBlockKey(b)));
   return {
     ...current,
     seenSeqs: mergedSeen,
     messages: [...prependedMessages, ...current.messages],
     workGroups: [...prependedWork, ...current.workGroups],
-    hasMoreBefore: Boolean(page.hasMoreBefore),
+    uiBlocks: [...prependedUiBlocks, ...current.uiBlocks],
+    historyReplaced: olderState.historyReplaced,
+    hasMoreBefore: Boolean(page.hasMoreBefore) && !olderState.historyReplaced,
     oldestSeq: page.oldestSeq ?? olderState.oldestSeq ?? current.oldestSeq,
   };
 }

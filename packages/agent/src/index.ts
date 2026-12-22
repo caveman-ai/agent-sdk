@@ -14,7 +14,13 @@ export {
   type AgentBuildResult,
   type AgentBuildTool,
 } from "./build.ts";
-export { runInProcess, type InProcessRunOptions, type InProcessRunResult } from "./inprocess.ts";
+export {
+  runInProcess,
+  streamInProcess,
+  type InProcessRunOptions,
+  type InProcessRunResult,
+  type InProcessStream,
+} from "./inprocess.ts";
 export { LiveEventCoalescer, type LiveEventCoalescerOptions } from "./coalescer.ts";
 export {
   assertSafeThreadId,
@@ -40,10 +46,14 @@ export {
   type SendMessageOptions,
   type SendMessageReceipt,
   type ThreadBackend,
+  type ThreadRun,
+  type ThreadRunInput,
+  type ThreadRunOutcome,
   type ThreadRuntime,
   type ThreadRuntimeOptions,
 } from "./thread-runtime.ts";
-export { createAgentServer, type AgentServer, type AgentServerOptions } from "./server.ts";
+export { createAgUiBackend, type AgUiBackendOptions } from "./ag-ui-backend.ts";
+export { createAgentServer, type AgentServer, type AgentServerOptions, type Caller } from "./server.ts";
 export {
   appLoadoutFor,
   appLoadouts,
@@ -75,15 +85,24 @@ export { gateRulesForTools, toHarnessTool, type ToHarnessToolOptions } from "./h
 export {
   CavemanError,
   EPHEMERAL_EVENT_TYPES,
+  extractStreamingUiBlocks,
   isEphemeralEvent,
+  isUiComponentKind,
   isValidEventType,
+  parseStreamingUiBlock,
+  repairPartialJson,
   SESSION_EVENT_TYPE_RE,
+  UI_COMPONENT_KINDS,
+  uiBlockFallbackMarkdown,
   ZERO_USAGE,
   type ApprovalAsk,
   type Ask,
+  type AskReply,
+  type ClientTool,
   type EphemeralDeltaEvent,
   type GateRisk,
   type GateStatus,
+  type HistoryMessage,
   type InteractionMode,
   type LiveSessionEvent,
   type ModelDescriptor,
@@ -102,6 +121,23 @@ export {
   type StopReason,
   type StructuredQuestion,
   type ToolAsk,
+  type UiBlock,
+  type UiBlockProps,
+  type UiCalloutProps,
+  type UiChartDatum,
+  type UiChartProps,
+  type UiChecklistItem,
+  type UiChecklistProps,
+  type UiComparisonProps,
+  type UiComparisonRow,
+  type UiComponentKind,
+  type UiKvItem,
+  type UiKvProps,
+  type UiMetricItem,
+  type UiMetricsProps,
+  type UiTabItem,
+  type UiTabsProps,
+  type UiTone,
   type Usage,
   type UserEvent,
 } from "./types.ts";

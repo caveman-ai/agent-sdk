@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useInsertionEffect, useRef, useState } from "react";
 import { createBatcher } from "./batch.js";
 import {
+  closeAsk,
   hydrateThreadSnapshot,
   prependThreadHistory,
   reduceThreadEvent,
@@ -287,11 +288,11 @@ export function useThread({ api, threadId, tail = 80 }) {
   }, [postAction]);
   const forceStop = useCallback(async () => postAction({ action: "force_stop" }), [postAction]);
   const approve = useCallback(async (askId, decision, message) => {
-    setState((prev) => ({ ...prev, pendingApproval: null }));
+    setState((prev) => closeAsk(prev, askId));
     return postAction({ action: "approval", askId, decision, message });
   }, [postAction]);
   const answerQuestion = useCallback(async (askId, text, answers) => {
-    setState((prev) => ({ ...prev, pendingQuestions: null }));
+    setState((prev) => closeAsk(prev, askId));
     return postAction({ action: "answer", askId, text, answers });
   }, [postAction]);
   const decidePlan = useCallback(

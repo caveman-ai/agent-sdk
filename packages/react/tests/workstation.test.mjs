@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   THREAD_INITIAL_STATE,
+  closeAsk,
   hydrateThreadSnapshot,
   prependThreadHistory,
   reduceThreadEvent,
@@ -96,4 +97,63 @@ test("thread reducer hydrates snapshot, streams deltas, reconciles optimistic ec
 test("THREAD_INITIAL_STATE starts clean", () => {
   assert.equal(THREAD_INITIAL_STATE.phase, "idle");
   assert.equal(THREAD_INITIAL_STATE.messages.length, 0);
+});
+
+test("an ask someone else answered closes, and only that ask", () => {
+  const ask = (seq, ask_id) => ({ seq, type: "requires_action", data: { kind: "approval", ask_id, tool: "issue_refund", input: {} } });
+  const resolved = (seq, ask_id) => ({ seq, type: "action.resolved", data: { ask_id, by: "caller" } });
+  const waiting = [{ seq: 1, type: "session.status", data: { status: "running" } }, ask(2, "ask_1")].reduce(reduceThreadEvent, THREAD_INITIAL_STATE);
+  assert.equal(waiting.phase, "awaiting_approval");
+
+  const other = reduceThreadEvent(waiting, resolved(3, "ask_0"));
+  assert.equal(other.pendingApproval.ask_id, "ask_1");
+  assert.equal(other.phase, "awaiting_approval");
+
+  const closed = reduceThreadEvent(other, resolved(4, "ask_1"));
+  assert.equal(closed.pendingApproval, null);
+  assert.equal(closed.phase, "working");
+
+  const stopping = reduceThreadEvent({ ...waiting, phase: "stopping" }, resolved(3, "ask_1"));
+  assert.equal(stopping.phase, "stopping", "closing an ask does not undo a stop");
+});
+
+test("a replaced history is the whole conversation from then on", () => {
+  const before = [
+    { seq: 1, type: "user.message", data: { text: "old question" } },
+    { seq: 2, type: "assistant.message", data: { text: "old answer" } },
+  ].reduce(reduceThreadEvent, THREAD_INITIAL_STATE);
+  const after = reduceThreadEvent(before, {
+    seq: 3,
+    type: "thread.history_replaced",
+    data: { messages: [{ role: "user", text: "edited question" }, { role: "assistant", text: "kept answer" }] },
+  });
+  assert.deepEqual(after.messages.map((m) => [m.role, m.text]), [["user", "edited question"], ["assistant", "kept answer"]]);
+  assert.equal(new Set(after.messages.map((m) => m.id)).size, 2);
+});
+
+test("asks open together are each shown until they are answered", () => {
+  for (const [kind, field] of [["approval", "pendingApproval"], ["question", "pendingQuestions"]]) {
+    const open = ["ask_1", "ask_2"].map((ask_id, i) => ({ seq: i + 1, type: "requires_action", data: { kind, ask_id, question: "?" } })).reduce(reduceThreadEvent, THREAD_INITIAL_STATE);
+    assert.equal(open[field].ask_id, "ask_2");
+    const one = closeAsk(open, "ask_2");
+    assert.equal(one[field].ask_id, "ask_1", "the other still waits");
+    assert.equal(reduceThreadEvent(one, { seq: 3, type: "action.resolved", data: { ask_id: "ask_2", by: "caller" } })[field].ask_id, "ask_1");
+    assert.equal(closeAsk(one, "ask_1")[field], null);
+    assert.equal(reduceThreadEvent(open, { seq: 3, type: "turn.terminal", data: {} })[field], null);
+  }
+});
+
+test("nothing from before a replaced history comes back by scrolling up", () => {
+  const said = (seq, text) => ({ seq, type: "user.message", data: { text } });
+  const replaced = { seq: 3, type: "thread.history_replaced", data: { messages: [{ role: "user", text: "edited" }] } };
+  const texts = (state) => state.messages.map((m) => m.text);
+
+  const hydrated = hydrateThreadSnapshot({ events: [replaced, said(4, "next")], hasMoreBefore: true, oldestSeq: 3, newestSeq: 4 });
+  assert.equal(hydrated.hasMoreBefore, false);
+  assert.deepEqual(texts(prependThreadHistory(hydrated, { events: [said(1, "old")], hasMoreBefore: false, oldestSeq: 1 })), ["edited", "next"]);
+
+  const later = hydrateThreadSnapshot({ events: [said(4, "next")], hasMoreBefore: true, oldestSeq: 4, newestSeq: 4 });
+  const paged = prependThreadHistory(later, { events: [said(2, "old"), replaced], hasMoreBefore: true, oldestSeq: 2 });
+  assert.deepEqual(texts(paged), ["edited", "next"]);
+  assert.equal(paged.hasMoreBefore, false);
 });

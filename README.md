@@ -10,7 +10,7 @@ Build, evaluate, and run AI agents in-process on the exact Apache-2.0 harness th
 <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111?style=flat-square" alt="Apache-2.0"></a>
 <a href="#quickstart"><img src="https://img.shields.io/badge/node-%3E%3D22-111?style=flat-square" alt="Node >= 22"></a>
 <a href="#harness-engine"><img src="https://img.shields.io/badge/engine-Harness-111?style=flat-square" alt="Harness"></a>
-<a href="#examples"><img src="https://img.shields.io/badge/examples-5_tested_recipes-111?style=flat-square" alt="5 tested recipes"></a>
+<a href="#examples"><img src="https://img.shields.io/badge/examples-6_tested_recipes-111?style=flat-square" alt="6 tested recipes"></a>
 
 <table>
 <tr>
@@ -203,6 +203,35 @@ Run the exact same agent definition on Caveman Cloud by passing your API key to 
 
 ---
 
+## Works with your stack
+
+One agent, over the protocols other tools already speak. Mount them on the agent server:
+
+```ts
+import { createAgentServer, createInProcessBackend, createThreadRuntime } from "@caveman-ai/agent";
+import { agUi, aiSdk, mcp } from "@caveman-ai/agent/protocols";
+
+const runtime = createThreadRuntime({ backend: createInProcessBackend({ agent: billing, model: "anthropic/claude-sonnet-4-6" }) });
+const server = createAgentServer({
+  runtime,
+  protocols: [agUi(), aiSdk(), mcp({ name: "billing", description: "Answers billing questions." })],
+});
+```
+
+| Protocol | Reaches |
+| --- | --- |
+| `agUi()` | CopilotKit, assistant-ui, TanStack AI and other AG-UI 1.0 interfaces |
+| `aiSdk()` | `useChat`, AI Elements, assistant-ui |
+| `a2a()` | Agents that delegate over A2A 1.0 or 0.3, such as Google ADK and Strands |
+| `mcp()` | Any MCP client: Claude Code, Codex, Cursor |
+| `serveAcp()` | Zed, JetBrains and other ACP editors |
+
+It works the other way too. `createAgUiBackend({ url })` runs an agent built with LangGraph, LangChain, Mastra, Google ADK, Pydantic AI or Strands as a Caveman thread, and serves it over every protocol above.
+
+Streaming, approvals, questions and client-side tools work over each one. See [Protocols & Frameworks](./docs/protocols.mdx).
+
+---
+
 ## Harness engine
 
 `@caveman-ai/agent/harness` re-exports [`@caveman-ai/harness`](./packages/harness/README.md) with `toHarnessTool()` included:
@@ -229,6 +258,7 @@ Every starter recipe in [`examples/basics/`](./examples/basics/README.md) is a s
 | 03 | [`03-harness-session.ts`](./examples/basics/03-harness-session.ts) | Direct **Harness** (`@caveman-ai/agent/harness`): `HarnessSession`, `appLoadoutFor`, `LocalEnv`, `toHarnessTool`, and `beforeCall` hooks |
 | 04 | [`04-deterministic-build.ts`](./examples/basics/04-deterministic-build.ts) | Compiling an agent definition into a byte-stable `AGENT.md` + SHA-256 build manifest |
 | 05 | [`05-evals-and-graders.ts`](./examples/basics/05-evals-and-graders.ts) | Grading agent runs locally with `@caveman-ai/evals` (`contains`, `tool_called`, `cost_threshold`) |
+| 06 | [`06-serve-protocols.ts`](./examples/basics/06-serve-protocols.ts) | One agent over **AG-UI**, the **AI SDK** and **MCP**, asking before a gated tool runs |
 
 Browse [`examples/README.md`](./examples/README.md) for setup and run commands.
 
@@ -255,7 +285,7 @@ Every doc page lives in [`docs/`](./docs/) and aggregates into `docs.caveman.so/
 
 - [Overview](./docs/index.mdx) · [Quickstart](./docs/quickstart.mdx)
 - [Harness Reference](./docs/harness.mdx) · [AGENT.md &amp; Deterministic Builds](./docs/agent-md.mdx) · [Skills](./docs/skills.mdx)
-- [Sessions, Events &amp; Parking](./docs/sessions.mdx) · [Sandboxes: Local, Docker, and Cloud](./docs/sandboxes.mdx)
+- [Sessions, Events &amp; Parking](./docs/sessions.mdx) · [Protocols &amp; Frameworks](./docs/protocols.mdx) · [Sandboxes: Local, Docker, and Cloud](./docs/sandboxes.mdx)
 - [Evals &amp; Graders](./docs/evals.mdx) · [Session Protocol v1](./docs/protocol.mdx)
 
 ## Development

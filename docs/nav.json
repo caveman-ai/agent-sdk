@@ -49,6 +49,12 @@
           "blurb": "Multi-turn conversations, streaming events, custom tools, and durable parking."
         },
         {
+          "slug": "agent/protocols",
+          "title": "Protocols & Frameworks",
+          "file": "protocols.mdx",
+          "blurb": "Serve an agent over AG-UI, the AI SDK, A2A, MCP or ACP, and run agents built with other frameworks."
+        },
+        {
           "slug": "agent/sandboxes",
           "title": "Sandboxes",
           "file": "sandboxes.mdx",

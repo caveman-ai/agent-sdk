@@ -12,11 +12,19 @@ import {
   type HarnessModel,
   type HarnessStreamFn,
   type HarnessTool,
-  type SessionEvent as HarnessSessionEvent,
 } from "@caveman-ai/harness";
 import type { AgentDefinition } from "./agent.ts";
+import { LiveEventCoalescer } from "./coalescer.ts";
+import { createHarnessEventTranslator, usageOfTurn } from "./harness-events.ts";
 import { loadSkillTool, refuseLoadSkillClash, resolveSkills, skillsIndex } from "./skill.ts";
-import { CavemanError, ZERO_USAGE, type SessionEvent, type StopReason, type Usage } from "./types.ts";
+import {
+  CavemanError,
+  type EphemeralDeltaEvent,
+  type LiveSessionEvent,
+  type SessionEvent,
+  type StopReason,
+  type Usage,
+} from "./types.ts";
 
 /** What an in-process run gives the model for an agent. */
 export interface InProcessSurface {
@@ -46,7 +54,7 @@ export function inProcessSurface(agent: AgentDefinition | undefined, options: { 
     parameters: t.inputSchema as any,
     execute: async (_id: string, params: any) => {
       const res = await t.call(params);
-      return { content: [{ type: "text" as const, text: res.content }], details: { isError: res.isError } };
+      return { content: [{ type: "text" as const, text: res.content }], details: { isError: res.isError }, isError: res.isError };
     },
   }));
 
@@ -97,6 +105,14 @@ export interface InProcessRunOptions {
   /** Shorthand to supply a GateProvider for gated tools declared on `agent`. */
   readonly gateProvider?: GateProvider;
   readonly onEvent?: (event: SessionEvent) => void;
+  /** Receives live ephemeral streaming deltas (`agent.message.delta`, `agent.thinking.delta`, `agent.tool_use.delta`, `agent.tool_output.delta`, `agent.ui.block.delta`). */
+  readonly onDelta?: (event: EphemeralDeltaEvent) => void;
+  /** Receives both durable `SessionEvent` and ephemeral `EphemeralDeltaEvent` frames in strict causal order. */
+  readonly onLiveEvent?: (event: LiveSessionEvent) => void;
+  /** Optional coalescing window (ms) for ephemeral streaming deltas. Defaults to `0` (immediate). */
+  readonly deltaWindowMs?: number;
+  /** Optional AbortSignal to cancel the in-process run cleanly. */
+  readonly signal?: AbortSignal;
 }
 
 export interface InProcessRunResult {
@@ -105,6 +121,11 @@ export interface InProcessRunResult {
   readonly usage: Usage;
   readonly events: ReadonlyArray<SessionEvent>;
   readonly loadout: string;
+}
+
+export interface InProcessStream extends AsyncIterable<LiveSessionEvent> {
+  /** Resolves with the final run summary once the stream ends. */
+  readonly result: Promise<InProcessRunResult>;
 }
 
 /** Runs an AgentDefinition directly in-process on Harness (zero external binary). */
@@ -147,10 +168,26 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
   const env = new LocalEnv({ cwd });
   const events: Array<SessionEvent> = [];
   let seq = 0;
-  const emit = (type: SessionEvent["type"], data: any) => {
+  let deltaSeq = 0;
+  const coalescer = new LiveEventCoalescer({
+    windowMs: options.deltaWindowMs ?? 0,
+    onEmit: (ev) => {
+      if (ev.type.endsWith(".delta")) {
+        options.onDelta?.(ev as EphemeralDeltaEvent);
+      } else {
+        options.onEvent?.(ev as SessionEvent);
+      }
+      options.onLiveEvent?.(ev);
+    },
+  });
+  const emit = (type: SessionEvent["type"], data: unknown) => {
     const ev = { seq: ++seq, type, created_at: new Date().toISOString(), data } as SessionEvent;
     events.push(ev);
-    options.onEvent?.(ev);
+    coalescer.push(ev);
+  };
+  const emitDelta = (type: EphemeralDeltaEvent["type"], data: unknown) => {
+    const ev = { seq: --deltaSeq, type, created_at: new Date().toISOString(), data } as EphemeralDeltaEvent;
+    coalescer.push(ev);
   };
 
   const baseGate = options.agent.gate;
@@ -186,50 +223,87 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
   emit("session.status", { status: "running", stop_reason: null, model: model.id });
   emit("user.message", { text: options.task, origin: "sdk" });
 
+  const translator = createHarnessEventTranslator({ emit, emitDelta });
+
   try {
     const outcome = await session.runTurn(options.task, {
-      onEvent: (ev: HarnessSessionEvent) => {
-        if (ev.type === "pi") {
-          const pe = ev.event;
-          if (pe.type === "tool_execution_start") {
-            emit("agent.tool_use", { id: String(pe.toolCallId ?? ""), name: String(pe.toolName ?? ""), input: pe.args ?? {} });
-          } else if (pe.type === "tool_execution_end") {
-            emit("agent.tool_result", { tool_use_id: String(pe.toolCallId ?? ""), is_error: Boolean(pe.isError), output: pe.result ?? "" });
-          }
-        } else if (ev.type === "gate_requested") {
-          emit("gate.requested", {
-            gate_id: ev.request.gateId,
-            tool: ev.request.tool,
-            action: ev.request.action,
-            risk: ev.request.risk,
-            summary: ev.request.summary,
-            input: ev.request.input,
-          });
-        } else if (ev.type === "gate_decided") {
-          emit("gate.decided", {
-            gate_id: ev.decision.gateId,
-            tool: ev.request.tool,
-            status: ev.decision.status,
-            ...(ev.decision.reason === undefined ? {} : { reason: ev.decision.reason }),
-            ...(ev.decision.decidedBy === undefined ? {} : { decided_by: ev.decision.decidedBy }),
-          });
-        }
-      },
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      onEvent: translator.push,
     });
     const finalText = outcome.finalText ?? "";
-    if (finalText) emit("agent.message", { text: finalText });
-    const usage: Usage = {
-      input_tokens: outcome.usage?.input ?? ZERO_USAGE.input_tokens,
-      output_tokens: outcome.usage?.output ?? ZERO_USAGE.output_tokens,
-      cache_read_tokens: outcome.usage?.cacheRead ?? ZERO_USAGE.cache_read_tokens,
-      cost_usd: outcome.usage?.costUsd ?? ZERO_USAGE.cost_usd,
-    };
+    translator.finish(finalText);
+    const usage = usageOfTurn(outcome.usage);
     emit("session.usage", usage);
     const stopReason: StopReason = outcome.status === "error" ? "error" : outcome.status === "stopped" ? "interrupted" : "end_turn";
     emit("session.status", { status: "terminated", stop_reason: stopReason, model: model.id });
+    coalescer.dispose();
     return { text: finalText, stop_reason: stopReason, usage, events, loadout: loadout.name };
   } finally {
+    coalescer.dispose();
     await session.close();
     await env.close();
   }
+}
+
+/**
+ * Streams an in-process agent run as an `AsyncIterable<LiveSessionEvent>`
+ * yielding token deltas (`agent.message.delta`, `agent.thinking.delta`,
+ * `agent.tool_use.delta`, `agent.tool_output.delta`, `agent.ui.block.delta`)
+ * alongside durable `SessionEvent`s in strict causal order.
+ */
+export function streamInProcess(options: InProcessRunOptions): InProcessStream {
+  const queue: LiveSessionEvent[] = [];
+  let wake: (() => void) | null = null;
+  let done = false;
+  let failure: unknown = undefined;
+  let hasFailure = false;
+
+  const notify = () => {
+    const fn = wake;
+    wake = null;
+    fn?.();
+  };
+
+  const result = runInProcess({
+    ...options,
+    onLiveEvent: (ev) => {
+      options.onLiveEvent?.(ev);
+      queue.push(ev);
+      notify();
+    },
+  }).then(
+    (res) => {
+      done = true;
+      notify();
+      return res;
+    },
+    (err) => {
+      failure = err;
+      hasFailure = true;
+      done = true;
+      notify();
+      throw err;
+    },
+  );
+  // Prevent unhandled rejection when caller consumes the async iterator instead of awaiting `.result`.
+  result.catch(() => undefined);
+
+  return {
+    result,
+    async *[Symbol.asyncIterator](): AsyncGenerator<LiveSessionEvent> {
+      let idx = 0;
+      for (;;) {
+        while (idx < queue.length) {
+          yield queue[idx++]!;
+        }
+        if (done) {
+          if (hasFailure) throw failure;
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+    },
+  };
 }

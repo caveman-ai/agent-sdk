@@ -12,3 +12,7 @@ Packages licensed under the MIT License (see each package's LICENSE / package.js
   - @caveman-ai/protocol
   - @caveman-ai/evals
   - caveman-evals (python/caveman-evals)
+
+Test fixtures from other projects:
+  - packages/agent/tests/fixtures/ag-ui-1.0-streams.json: the AG-UI 1.0 conformance streams, from
+    https://github.com/ag-ui-protocol/ag-ui (MIT License, Copyright (c) 2025)

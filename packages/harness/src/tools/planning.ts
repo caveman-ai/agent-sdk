@@ -68,6 +68,7 @@ export interface PlanningHooks {
   askUserQuestion?: (
     questions: readonly UserQuestion[],
     signal: AbortSignal | undefined,
+    call: { readonly id: string },
   ) => Promise<readonly UserQuestionAnswer[]>;
   /** Spawns and awaits a focused subagent run, returning its summary. */
   runSubagent?: (
@@ -186,7 +187,7 @@ export function createPlanningTools(hooks: PlanningHooks): AgentTool<any, ToolDe
         }),
         executionMode: "sequential",
         async execute(
-          _id,
+          id,
           params: {
             questions: Array<{
               id: string;
@@ -208,7 +209,7 @@ export function createPlanningTools(hooks: PlanningHooks): AgentTool<any, ToolDe
             })),
             ...(q.multi_select === undefined ? {} : { multiSelect: q.multi_select }),
           }));
-          const answers = await askUserQuestion(normalized, signal);
+          const answers = await askUserQuestion(normalized, signal, { id });
           return ok(JSON.stringify({ answers }, null, 2));
         },
       }),

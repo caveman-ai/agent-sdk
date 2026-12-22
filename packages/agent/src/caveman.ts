@@ -9,10 +9,11 @@ import { Agents } from "@caveman-ai/sdk/agents";
 import { agentFileText, handlersOf, type AgentDefinition } from "./agent.ts";
 import { runCloudAutomation, runLocalAutomation, type AutomationRunOptions, type AutomationRunResult } from "./automations.ts";
 import { publishedAgentOf, startCloud } from "./cloud.ts";
+import { addUsage } from "./harness-events.ts";
 import { startLocal, type ModelEndpoint } from "./local.ts";
 import { Session, type AskHandlers, type SessionResult } from "./session.ts";
 import type { Tool } from "./tool.ts";
-import { CavemanError, ZERO_USAGE, type Usage } from "./types.ts";
+import { CavemanError, ZERO_USAGE } from "./types.ts";
 
 export interface CavemanOptions {
   /** A Caveman Cloud `code:run` key: sessions run on Cloud. Without one they run on this machine. */
@@ -89,13 +90,6 @@ const UNFIXABLE = new Set(["runtime_unavailable", "usage", "agent_invalid", "mod
 
 const CHECK_TIMEOUT_MS = 10 * 60_000;
 const FEEDBACK_MAX = 4000;
-
-const addUsage = (a: Usage, b: Usage): Usage => ({
-  input_tokens: a.input_tokens + b.input_tokens,
-  output_tokens: a.output_tokens + b.output_tokens,
-  cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
-  cost_usd: Math.round((a.cost_usd + b.cost_usd) * 1e6) / 1e6,
-});
 
 /** Runs `command` in `cwd`; fails with the end of its output. */
 function commandCheck(command: string, cwd: string): Promise<{ passed: boolean; feedback?: string }> {

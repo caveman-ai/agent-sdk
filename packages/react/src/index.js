@@ -43,6 +43,10 @@ export {
   useQuestionHotkeys,
   useTypeToFocus,
 } from "./workstation.js";
+export {
+  createPreservedStateStore,
+  usePreservedBlockState,
+} from "./ui-state.js";
 
 /**
  * Dereferenced on call, never at import: this module renders on the server in

@@ -1,0 +1,156 @@
+A Caveman agent speaks the protocols other tools already use, in both directions:
+
+- **Serve it.** Put the agent behind AG-UI, the AI SDK, A2A, MCP or ACP, and existing interfaces, agents and editors can drive it.
+- **Bring yours.** Run any agent that speaks AG-UI as a Caveman thread. It gets the same event journal, React hooks and protocols.
+
+## Which one do I need?
+
+| You have | Use | Works with |
+|---|---|---|
+| A web chat built with `useChat` | `aiSdk()` | AI SDK UI, AI Elements, assistant-ui |
+| A CopilotKit or other AG-UI interface | `agUi()` | CopilotKit, assistant-ui, TanStack AI |
+| Another agent that should delegate to this one | `a2a()` | Google ADK, Strands and other A2A 1.0 or 0.3 clients |
+| A tool-using agent or app | `mcp()` | Any MCP client, including Claude Code, Codex and Cursor |
+| A code editor | `serveAcp()` | Zed, JetBrains IDEs and other ACP v1 editors |
+| An agent built with another framework | `createAgUiBackend()` | LangGraph, LangChain, Mastra, Google ADK, Pydantic AI, Strands, and others that speak AG-UI |
+
+## Serve an agent
+
+Protocols are mounted on `createAgentServer`, beside its own routes and on the same threads:
+
+```ts
+import { createServer } from "node:http";
+import { createAgentServer, createInProcessBackend, createThreadRuntime } from "@caveman-ai/agent";
+import { agUi, aiSdk, a2a, mcp } from "@caveman-ai/agent/protocols";
+import { billing } from "./billing.ts";
+
+const runtime = createThreadRuntime({
+  backend: createInProcessBackend({ agent: billing, model: "anthropic/claude-sonnet-4-6" }),
+});
+
+const server = createAgentServer({
+  runtime,
+  authenticate: async (request) => {
+    const user = await userOf(request); // your session or API key check
+    return user === undefined ? null : { owner: user.id };
+  },
+  protocols: [
+    agUi(), // POST /ag-ui
+    aiSdk(), // POST /ai-sdk
+    mcp({ name: "billing", description: "Answers billing questions and issues refunds." }), // POST /mcp
+    a2a({ name: "billing", description: "Answers billing questions.", version: "1.0.0", url: "https://agents.example.com" }), // POST /a2a
+  ],
+});
+
+createServer(server.nodeHandler).listen(8080);
+```
+
+`server.fetch` is a standard `Request` to `Response` handler for Next.js, Hono, Bun, Deno and Workers. To put one protocol on a route of its own, give it the path `/`:
+
+```ts
+// app/api/chat/route.ts
+const server = createAgentServer({ runtime, basePath: "/api/chat", protocols: [aiSdk({ path: "/" })] });
+export const POST = server.fetch;
+```
+
+If your interface is served from another origin, name it: `createAgentServer({ allowedOrigins: ["https://app.example.com"], ... })`. Its requests sign in with a header, as cookies are not accepted across origins.
+
+To serve an agent that runs on Caveman Cloud, use `createCloudBackend({ apiKey, deployment: "billing" })` as the backend. Nothing else changes.
+
+<Warning>
+A thread's id comes from the client. Set `authenticate` wherever more than one person can reach the server: each thread then belongs to the owner that started it, and does not exist for anyone else.
+</Warning>
+
+## Approvals, questions and client tools
+
+A turn that needs something from its caller parks, and the protocol says so in its own words. The answer continues the same turn.
+
+| | Approval ([Gate](./sessions.mdx)) | Question | Tool the client runs |
+|---|---|---|---|
+| **AG-UI** | Interrupt with `reason: "tool_call"`, answered by `resume` with `{ approved }` | Interrupt with `reason: "input_required"` and a `responseSchema` | Frontend tool, named in `pendingToolCallIds` |
+| **AI SDK** | `approval-requested`, answered by `addToolApprovalResponse` | A call to `ask_user_question`, answered by `addToolOutput` | A tool call, answered by `addToolOutput` |
+| **A2A** | `INPUT_REQUIRED`, answered by `{ approved: true }` or a plain "yes" | `INPUT_REQUIRED`, answered in words or data | Not offered |
+| **MCP** | `status: "requires_action"`, answered with the `<name>_answer` tool | The same | Not offered |
+| **ACP** | A permission request | A form, or choices when the editor has no forms | The editor's MCP servers |
+
+Approvals fail closed. An answer that does not plainly allow the call refuses it, and an approval no one answers expires after an hour. Set `gate.timeoutMs` to change that.
+
+A gated tool asks through the thread when the agent has no `gateProvider`. With one, the provider decides and no one is asked.
+
+A parked turn waits in the process that runs it. If that process restarts, a late answer gets `ask_not_open`.
+
+## Run an agent from another framework
+
+Serve your agent with its framework's AG-UI integration, then point a backend at it:
+
+```ts
+import { createAgentServer, createAgUiBackend, createThreadRuntime } from "@caveman-ai/agent";
+import { aiSdk, mcp } from "@caveman-ai/agent/protocols";
+
+const runtime = createThreadRuntime({
+  backend: createAgUiBackend({
+    url: "http://localhost:8000/", // your LangGraph, Pydantic AI, Mastra... agent
+    headers: { authorization: `Bearer ${process.env.AGENT_TOKEN}` },
+  }),
+});
+
+// That agent now works with useChat and any MCP client.
+export const server = createAgentServer({ runtime, protocols: [aiSdk(), mcp({ name: "researcher", description: "Researches a topic." })] });
+```
+
+LangGraph, LangChain, Mastra, Google ADK, Pydantic AI and Strands agents are tested this way. CrewAI, LlamaIndex, Agno and Microsoft Agent Framework publish AG-UI integrations too.
+
+Interrupts become approvals and questions, frontend tools become client tools, and shared state is kept between runs. LangGraph's `on_interrupt` events and LangChain's human-in-the-loop middleware are understood as they are.
+
+AG-UI reports tokens and not prices, so `cost_usd` is `0` for these threads.
+
+## Editors
+
+An editor starts the agent as a process and talks to it over stdio:
+
+```ts
+#!/usr/bin/env node
+import { createInProcessBackend, createThreadRuntime } from "@caveman-ai/agent";
+import { LocalEnv } from "@caveman-ai/agent/harness";
+import { serveAcp } from "@caveman-ai/agent/protocols";
+import { builder } from "./builder.ts";
+
+const runtime = createThreadRuntime({
+  backend: createInProcessBackend({
+    agent: builder,
+    model: "anthropic/claude-sonnet-4-6",
+    env: (thread) => new LocalEnv({ cwd: thread.metadata!.cwd! }), // the folder the editor has open
+  }),
+});
+
+await serveAcp({ runtime, name: "builder", version: "1.0.0" });
+```
+
+Write logs to stderr: stdout carries the protocol.
+
+## Your own interface
+
+Every protocol is built on `runtime.run()`, which is there for you too. One run is one exchange: it ends when the turn ends, or when the turn needs an answer.
+
+```ts
+const run = await runtime.run("thread-1", { text: "Refund invoice 4411" });
+for await (const event of run.events) render(event);
+
+const outcome = await run.outcome;
+if (outcome.status === "requires_action") {
+  const [ask] = outcome.asks;
+  await runtime.run("thread-1", {
+    replies: [{ type: "user.approval", ask_id: ask.ask_id, decision: "allow" }],
+  });
+}
+```
+
+To add a protocol, implement `AgentProtocol`. `createPartAssembler` turns a run's events into messages and tool calls that open, grow and close.
+
+## Limits
+
+- Messages carry text. Images and files in a message are skipped.
+- **AG-UI:** served over SSE, not Protobuf. The agent reads the client's `state` and does not write to it.
+- **A2A:** JSON-RPC, versions 1.0 and 0.3. `ListTasks` and push notifications return their standard "not supported" errors. Anyone can read the agent card, even when the server needs credentials: set `bearerAuth` so it tells callers to send a token.
+- **MCP:** streamable HTTP. A browser's request is refused unless its origin is in the server's `allowedOrigins`, even when the page is on the same origin.
+- **ACP:** version 1.

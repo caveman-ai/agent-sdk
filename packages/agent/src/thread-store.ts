@@ -6,13 +6,13 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { isEphemeralEvent, type InteractionMode, type SessionEvent } from "./types.ts";
+import { CavemanError, isEphemeralEvent, type InteractionMode, type SessionEvent } from "./types.ts";
 
 const SAFE_THREAD_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 export function assertSafeThreadId(threadId: string): void {
   if (!SAFE_THREAD_ID_RE.test(threadId) || threadId === "." || threadId === "..") {
-    throw new Error(`Invalid threadId: ${JSON.stringify(threadId)}`);
+    throw new CavemanError("input_invalid", `Invalid threadId: ${JSON.stringify(threadId)}`);
   }
 }
 
@@ -122,6 +122,13 @@ function sliceHistoryPage(
   };
 }
 
+const threadExists = (id: string) => new CavemanError("thread_exists", `Thread already exists: ${id}`);
+
+/** For whoever only needs the thread to be there: another request may have made it first. */
+export const unlessThreadExists = (failure: unknown): void => {
+  if (!(failure instanceof CavemanError && failure.code === "thread_exists")) throw failure;
+};
+
 export class MemoryThreadStore implements ThreadStore {
   private readonly threads = new Map<string, ThreadRecord>();
   private readonly logs = new Map<string, SessionEvent[]>();
@@ -130,7 +137,7 @@ export class MemoryThreadStore implements ThreadStore {
     const id = input.id ?? `thr_${randomUUID().slice(0, 12)}`;
     assertSafeThreadId(id);
     if (this.threads.has(id)) {
-      throw new Error(`Thread already exists: ${id}`);
+      throw threadExists(id);
     }
     const now = new Date().toISOString();
     const record: ThreadRecord = {
@@ -379,8 +386,12 @@ export class JsonlThreadStore implements ThreadStore {
   async createThread(input: CreateThreadInput = {}): Promise<ThreadRecord> {
     const id = input.id ?? `thr_${randomUUID().slice(0, 12)}`;
     assertSafeThreadId(id);
-    const existing = await this.load(id);
-    if (existing) throw new Error(`Thread already exists: ${id}`);
+    // One at a time for an id, or two could both find it free and the second write take the first one's thread.
+    return this.withThreadLock(id, () => this.createUnlocked(id, input));
+  }
+
+  private async createUnlocked(id: string, input: CreateThreadInput): Promise<ThreadRecord> {
+    if (await this.loadUnlocked(id)) throw threadExists(id);
     const now = new Date().toISOString();
     const record: ThreadRecord = {
       id,
