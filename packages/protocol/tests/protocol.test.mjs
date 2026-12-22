@@ -39,6 +39,7 @@ test('protocol classifies ephemeral streaming deltas vs durable events and valid
     'turn.terminal',
     'checkpoint.created',
     'thread.rolled_back',
+    'thread.history_replaced',
     'thread.forked',
   ];
   for (const type of ephemeral) {
