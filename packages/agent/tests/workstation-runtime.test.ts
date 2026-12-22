@@ -114,6 +114,60 @@ test("LiveEventCoalescer merges consecutive deltas and flushes before durable ev
   assert.equal(emitted[1]!.type, "agent.message");
 });
 
+test("ThreadRuntime stops delivery when a listener unsubscribes during a delta flush", async () => {
+  const runtime = createThreadRuntime({ backend: makeMockBackend(), coalesceMs: 60_000 });
+  try {
+    const thread = await runtime.createThread({});
+    const first: string[] = [];
+    const second: string[] = [];
+    const unsubscribe = runtime.subscribe(thread.id, (event) => {
+      first.push(event.type);
+      if (event.type === "agent.message.delta") unsubscribe();
+    });
+    runtime.subscribe(thread.id, (event) => second.push(event.type));
+
+    await runtime.sendAndWait(thread.id, "hello");
+    assert.equal(first.at(-1), "agent.message.delta");
+    assert.ok(second.includes("plan.updated"));
+    assert.ok(second.includes("agent.message"));
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("LiveEventCoalescer stops buffering when a key change flush disposes it", () => {
+  const seen: number[] = [];
+  const coalescer = new LiveEventCoalescer({
+    windowMs: 60_000,
+    onEmit(event) {
+      seen.push(event.seq);
+      coalescer.dispose();
+    },
+  });
+  coalescer.push({ seq: -1, type: "agent.message.delta", created_at: "t1", data: { delta: "a" } });
+  coalescer.push({ seq: -2, type: "agent.thinking.delta", created_at: "t2", data: { delta: "b" } });
+  coalescer.flush();
+  assert.deepEqual(seen, [-1]);
+});
+
+test("LiveEventCoalescer delivers its final batch once and ignores pushes from that callback", () => {
+  const seen: number[] = [];
+  const coalescer = new LiveEventCoalescer({
+    windowMs: 60_000,
+    onEmit(event) {
+      seen.push(event.seq);
+      if (event.seq === -1) {
+        coalescer.push({ seq: -2, type: "agent.message.delta", created_at: "t2", data: { delta: "b" } });
+      }
+    },
+  });
+  coalescer.push({ seq: -1, type: "agent.message.delta", created_at: "t1", data: { delta: "a" } });
+  coalescer.dispose();
+  coalescer.dispose();
+  coalescer.flush();
+  assert.deepEqual(seen, [-1]);
+});
+
 test("JsonlThreadStore persists threads, serves windowed snapshots & history pages, forks, and rejects traversal", async () => {
   const dir = mkdtempSync(join(tmpdir(), "caveman-store-test-"));
   try {
