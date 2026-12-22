@@ -40,6 +40,7 @@ import { inProcessSurface } from "./inprocess.ts";
 import type { Transport } from "./session.ts";
 import {
   MemoryThreadStore,
+  unlessThreadExists,
   type CreateThreadInput,
   type ThreadHistoryPage,
   type ThreadRecord,
@@ -221,9 +222,16 @@ interface PendingAsk {
   readonly settle: (reply: AskReply | CavemanError, by: AskSource) => void;
 }
 
-interface QueuedTurn extends QueuedMessage, Pick<SendMessageOptions, "developerContext" | "systemContext" | "clientTools"> {
+type AskUpstream = (ask: NewAsk, signal?: AbortSignal) => Promise<AskReply>;
+
+/** What the runtime itself says of a turn it queues. */
+interface TurnOrigin {
   readonly historyReplaced?: boolean;
+  /** A turn a subagent was given asks through the thread that gave it: its caller is the one listening. */
+  readonly askUpstream?: AskUpstream;
 }
+
+interface QueuedTurn extends QueuedMessage, Pick<SendMessageOptions, "developerContext" | "systemContext" | "clientTools">, TurnOrigin {}
 
 interface ActiveThreadState {
   initialized: boolean;
@@ -241,8 +249,8 @@ interface ActiveThreadState {
   abortController: AbortController | null;
   queue: QueuedTurn[];
   pendingAsks: Map<string, PendingAsk>;
-  /** A subagent's thread asks through the thread that spawned it: its caller is the one listening. */
-  askUpstream: ((ask: NewAsk, signal?: AbortSignal) => Promise<AskReply>) | null;
+  /** Where the running turn's asks go, when not to this thread's own caller. */
+  askUpstream: AskUpstream | null;
   subscribers: Set<{ coalescer: LiveEventCoalescer; listener: (ev: LiveSessionEvent) => void }>;
   drainPromise: Promise<void> | null;
   /** Events on their way out, in order. */
@@ -477,6 +485,7 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
         state.currentTurnId = turnId;
         state.turnStartSeq = state.seq;
         state.followedTo = null;
+        state.askUpstream = msg.askUpstream ?? null;
         const abortController = new AbortController();
         state.abortController = abortController;
 
@@ -578,13 +587,14 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
                 title: child.title,
                 status: "running",
               });
-              (await ensureActive(child.id)).askUpstream = (ask, signal) => park(threadId, state, ask, signal);
               const stopChild = () => void runtime.interrupt(child.id);
               abortController.signal.addEventListener("abort", stopChild, { once: true });
               try {
-                const res = await runtime.sendAndWait(child.id, sub.task, {
+                const receipt = await deliver(child.id, sub.task, {
                   ...(sub.model === undefined ? {} : { model: sub.model }),
+                  askUpstream: (ask, signal) => park(threadId, state, ask, signal),
                 });
+                const res = await turnOf(receipt.inputId);
                 await emitDurable(threadId, state, "agent.subagent", {
                   workspace_id: null,
                   thread_id: child.id,
@@ -659,7 +669,9 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
         turnCompletionWaiters.delete(msg.inputId);
 
         if (state.deleted) break;
-        current = state.queue.shift();
+        // A message for the turn that just ended, which it did not take, comes before the ones that waited for it.
+        const steer = state.queue.findIndex((item) => item.mode === "steer");
+        current = state.queue.splice(Math.max(0, steer), 1)[0];
       }
       state.running = false;
       state.drainPromise = null;
@@ -675,7 +687,7 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
     threadId: string,
     state: ActiveThreadState,
     text: string,
-    opts: SendMessageOptions & Pick<QueuedTurn, "historyReplaced">,
+    opts: SendMessageOptions & TurnOrigin,
   ): Promise<SendMessageReceipt> => {
     if (opts.clientTools !== undefined) assertClientTools(opts.clientTools);
     const inputId = `in_${randomUUID().slice(0, 12)}`;
@@ -691,12 +703,29 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       ...(opts.systemContext === undefined ? {} : { systemContext: opts.systemContext }),
       ...(opts.clientTools === undefined ? {} : { clientTools: opts.clientTools }),
       ...(opts.historyReplaced === true ? { historyReplaced: true } : {}),
+      ...(opts.askUpstream === undefined ? {} : { askUpstream: opts.askUpstream }),
       createdAt: new Date().toISOString(),
     });
     if (queued) await emitDurable(threadId, state, "turn.queued", { input_id: inputId, text, mode });
     drainQueue(threadId, state);
     return { inputId, queued, mode };
   };
+
+  const deliver = async (threadId: string, text: string, opts: SendMessageOptions & TurnOrigin): Promise<SendMessageReceipt> => {
+    const trimmed = text.trim();
+    if (!trimmed) throw new CavemanError("input_invalid", "Message text cannot be empty.");
+    const existingState = threads.get(threadId);
+    if (existingState?.deleted) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
+    const thread = await store.getThread(threadId);
+    if (!thread) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
+    const state = await ensureActive(threadId);
+    if (state.deleted) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
+    return admit(threadId, state, trimmed, opts);
+  };
+
+  /** How the turn a message starts ends. */
+  const turnOf = (inputId: string): Promise<BackendTurnOutcome> =>
+    new Promise((resolve, reject) => void turnCompletionWaiters.set(inputId, { resolve, reject }));
 
   /** Follows the running turn (or the one `text` starts) from where the last run left it to its end or its next park. */
   const followRun = async (
@@ -734,6 +763,8 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
     let error: ThreadRunOutcome["error"];
     let stopReason: StopReason | null = null;
     let last = from;
+    /** This run's own message, sent into a turn that was under way. */
+    let sent: string | undefined;
 
     const track = (event: SessionEvent): void => {
       if (event.type === "agent.tool_use") openTools.add(event.data.id);
@@ -788,7 +819,8 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
           usage = event.data.usage;
           return;
         case "session.status":
-          if (event.data.status === "idle" && state.queue.length === 0) {
+          // The turn is over, and with it the run, unless it did not take the run's own message: that is up next.
+          if (event.data.status === "idle" && !state.queue.some((item) => item.inputId === sent)) {
             return end(
               stopReason === "error" ? "failed" : stopReason === "interrupted" ? "interrupted" : stopReason === "budget_reached" ? "budget_reached" : "completed",
             );
@@ -830,7 +862,7 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       input.signal?.addEventListener("abort", onAbort, { once: true });
       if (!ended) {
         // Before the answers: a message sent with them reaches the turn they resume.
-        if (text !== undefined) await admit(threadId, state, text, { ...input, historyReplaced, mode: state.running ? "steer" : "follow_up" });
+        if (text !== undefined) sent = (await admit(threadId, state, text, { ...input, historyReplaced, mode: state.running ? "steer" : "follow_up" })).inputId;
         for (const reply of input.replies ?? []) runtime.reply(threadId, reply);
         if (input.signal?.aborted) onAbort();
         // The thread's turns stopped without saying how: its store failed, or it was deleted.
@@ -943,22 +975,11 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
     },
 
     async send(threadId: string, text: string, opts: SendMessageOptions = {}): Promise<SendMessageReceipt> {
-      const trimmed = text.trim();
-      if (!trimmed) throw new CavemanError("input_invalid", "Message text cannot be empty.");
-      const existingState = threads.get(threadId);
-      if (existingState?.deleted) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
-      const thread = await store.getThread(threadId);
-      if (!thread) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
-      const state = await ensureActive(threadId);
-      if (state.deleted) throw new CavemanError("thread_not_found", `Thread not found: ${threadId}`);
-      return admit(threadId, state, trimmed, opts);
+      return deliver(threadId, text, opts);
     },
 
     async sendAndWait(threadId: string, text: string, opts: SendMessageOptions = {}): Promise<BackendTurnOutcome> {
-      const receipt = await runtime.send(threadId, text, opts);
-      return new Promise<BackendTurnOutcome>((resolve, reject) => {
-        turnCompletionWaiters.set(receipt.inputId, { resolve, reject });
-      });
+      return turnOf((await deliver(threadId, text, opts)).inputId);
     },
 
     editQueued(threadId: string, inputId: string, text: string): boolean {
@@ -1027,14 +1048,19 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
     },
 
     async run(threadId: string, input: ThreadRunInput): Promise<ThreadRun> {
-      const text = input.text?.trim() || undefined;
+      const said = input.text?.trim() || undefined;
       const replies = input.replies ?? [];
-      if (text === undefined && replies.length === 0) throw new CavemanError("input_invalid", "A run needs a message or an answer.");
+      if (said === undefined && replies.length === 0) throw new CavemanError("input_invalid", "A run needs a message or an answer.");
       if (input.clientTools !== undefined) assertClientTools(input.clientTools);
-      if (!(await store.getThread(threadId))) await runtime.createThread({ id: threadId, ...(input.model === undefined ? {} : { model: input.model }) });
+      if (!(await store.getThread(threadId))) await runtime.createThread({ id: threadId, ...(input.model === undefined ? {} : { model: input.model }) }).catch(unlessThreadExists);
       const state = await ensureActive(threadId);
       // A stopped turn takes a moment to end; a message sent right after a stop waits for it.
       if (state.abortController?.signal.aborted) await state.drainPromise;
+      // A client that posts its whole conversation with its answers may end it on the message the turn is already on.
+      const heard =
+        said !== undefined && replies.length > 0 && input.history !== undefined &&
+        sameConversation(historyOf(await store.getEventsAfter(threadId, 0)), [...input.history, { role: "user", text: said }]);
+      const text = heard ? undefined : said;
       if (state.followed) throw new CavemanError("thread_busy", `Another run is following thread ${threadId}.`);
 
       const asks = runtime.getOpenAsks(threadId);
@@ -1443,11 +1469,11 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
         return existing;
       }
       // Another provider, tool surface or history: rebuild HarnessSession, keeping the SAME env!
-      existing.session.pauseKeepAlive();
       const carried = ctx.historyReplaced ? told : existing.session.messages;
       const before = { clientTools: existing.clientTools, clientToolsKey: existing.clientToolsKey };
       existing.clientTools = sortedClientTools(ctx.clientTools);
       existing.clientToolsKey = toolsKey;
+      const replaced = existing.session;
       try {
         existing.session = buildSession({
           entry: existing,
@@ -1461,6 +1487,7 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
         Object.assign(existing, before);
         throw failure;
       }
+      replaced.pauseKeepAlive();
       existing.modelKey = modelKey;
       existing.provider = provider;
       existing.loadoutName = loadoutName;
@@ -1704,6 +1731,12 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
       ? `Earlier messages were withdrawn. Start again from this request:\n${nextTask}`
       : withContext("Earlier messages were edited. The conversation now reads", prior, nextTask);
 
+  /** A Cloud session takes words only, so what the application says beside a message goes ahead of it. */
+  const messageOf = (ctx: BackendTurnContext, text: string): string => {
+    const context = [ctx.systemContext, ctx.developerContext].filter((value) => value !== undefined && value.trim() !== "");
+    return context.length === 0 ? text : `Context from the application:\n${context.join("\n\n")}\n\n---\n${text}`;
+  };
+
   return {
     name: "caveman-cloud",
     capabilities: {
@@ -1726,10 +1759,10 @@ export function createCloudBackend(options: CloudBackendOptions): ThreadBackend 
 
       if (!handle) {
         const firstTask = withContext("Prior conversation context (forked thread)", ctx.priorMessages, ctx.text);
-        handle = await startHandle(ctx.thread, firstTask, ctx.model);
+        handle = await startHandle(ctx.thread, messageOf(ctx, firstTask), ctx.model);
         mailAccepted = true;
       } else {
-        expectedMailId = await handle.transport.message(ctx.historyReplaced ? retell(ctx.priorMessages, ctx.text) : ctx.text);
+        expectedMailId = await handle.transport.message(messageOf(ctx, ctx.historyReplaced ? retell(ctx.priorMessages, ctx.text) : ctx.text));
       }
 
       const onAbort = () => {

@@ -112,3 +112,13 @@ test("a deployment brings its own agent and model", () => {
   assert.throws(() => createCloudBackend({ apiKey: "k", deployment: "billing", model: "fast" }), { code: "usage" });
   assert.throws(() => createCloudBackend({ apiKey: "k", deployment: "billing", agent: "triage" }), { code: "usage" });
 });
+
+test("what the application says beside a message reaches the Cloud session with it", async (t) => {
+  const cloud = fakeCloud((post) => [running, ["agent.message", { text: "Heard." }], idle]);
+  const runtime = createThreadRuntime({ backend: createCloudBackend({ apiKey: "cave_live_test", cloudUrl: "https://api.example.test", deployment: "billing", fetch: cloud.fetch }) });
+  t.after(() => runtime.close());
+  await outcomeOf(await runtime.run("t1", { text: "Is it paid?", developerContext: "The page shows invoice 4411." }));
+  await outcomeOf(await runtime.run("t1", { text: "And now?", developerContext: "The page shows invoice 4412." }));
+  assert.match(cloud.posts[0]!.body.task, /invoice 4411[^]*Is it paid\?$/);
+  assert.match(cloud.posts[1]!.body.text, /invoice 4412[^]*And now\?$/);
+});

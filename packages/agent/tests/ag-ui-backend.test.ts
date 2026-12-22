@@ -8,6 +8,8 @@ import type { AddressInfo } from "node:net";
 import { createAgUiBackend, createThreadRuntime, type ThreadRun, type ThreadRunInput } from "../src/index.ts";
 import { applyJsonPatch } from "../src/json-patch.ts";
 import { agUi } from "../src/protocols/index.ts";
+import { questionReply } from "../src/protocols/replies.ts";
+import type { QuestionAsk } from "../src/types.ts";
 import { billing, refundTool, scriptedBackend, serve, type ScriptedMessage } from "./support/scripted-agent.ts";
 
 const collect = async (run: ThreadRun) => {
@@ -38,7 +40,7 @@ const canned = async (t: TestContext, runs: ReadonlyArray<ReadonlyArray<Record<s
   t.after(() => server.close());
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const runtime = createThreadRuntime({ backend: createAgUiBackend({ url, ...options }), coalesceMs: 0 });
-  return { received, run: async (input: ThreadRunInput) => collect(await runtime.run("t1", input)) };
+  return { received, runtime, run: async (input: ThreadRunInput) => collect(await runtime.run("t1", input)) };
 };
 const START = { type: "RUN_STARTED" };
 const FINISH = { type: "RUN_FINISHED" };
@@ -222,4 +224,53 @@ test("JSON Patch changes a copy, all or nothing", () => {
   const polluted = applyJsonPatch({}, [{ op: "add", path: "/__proto__", value: { bad: true } }]) as any;
   assert.equal(({} as any).bad, undefined);
   assert.equal(Object.getPrototypeOf(polluted), Object.prototype);
+});
+
+const ask = (value: unknown) => [START, { type: "CUSTOM", name: "on_interrupt", value }, FINISH];
+const says = (text: string) => [START, { type: "TEXT_MESSAGE_START", messageId: text, role: "assistant" }, { type: "TEXT_MESSAGE_CONTENT", messageId: text, delta: text }, { type: "TEXT_MESSAGE_END", messageId: text }, FINISH];
+
+test("a client that posts its whole conversation with an answer does not start the task again", async (t) => {
+  const { run, received } = await canned(t, [ask("Which region?"), says("Deployed."), ask("Which region?"), says("Deployed."), says("Told Bob.")]);
+  const answer = (first: Awaited<ReturnType<typeof run>>) => [{ type: "user.answer" as const, ask_id: first.outcome.asks[0]!.ask_id, text: "EU" }];
+  const parked = await run({ text: "Deploy it", history: [] });
+  const { outcome } = await run({ text: "Deploy it", history: [], replies: answer(parked) });
+  assert.equal(outcome.text, "Deployed.");
+  assert.equal(received.length, 2);
+
+  const history = [{ role: "user" as const, text: "Deploy it" }, { role: "assistant" as const, text: "Deployed." }];
+  const again = await run({ text: "Deploy it", history });
+  const both = await run({ text: "And tell Bob", history: [...history, { role: "user", text: "Deploy it" }], replies: answer(again) });
+  assert.equal(both.outcome.text, "Told Bob.", "a new message beside the answer is still heard, in the same run");
+  assert.equal(received.at(-1).messages.at(-1).content, "And tell Bob");
+});
+
+test("an answer's numbers and yeses go back as the agent's schema types them", async (t) => {
+  const responseSchema = { type: "object", properties: { region: { type: "string" }, count: { type: "integer" }, urgent: { type: "boolean" }, ports: { type: "array", items: { type: "integer" } } } };
+  const { run, received } = await canned(t, [[START, { type: "RUN_FINISHED", outcome: { type: "interrupt", interrupts: [{ id: "i1", reason: "input_required", responseSchema }] } }], says("Done.")]);
+  const { outcome } = await run({ text: "Deploy it" });
+  const values = { region: "eu", count: 3, urgent: true, ports: [80, 443] };
+  await run({ replies: [questionReply(outcome.asks[0] as QuestionAsk, values)] });
+  assert.deepEqual(received[1].resume[0].payload, values);
+});
+
+test("an edited conversation keeps the shared state and the usage so far", async (t) => {
+  const usage = [{ inputTokens: 10, outputTokens: 1 }];
+  const { run, received } = await canned(t, [[START, { type: "STATE_SNAPSHOT", snapshot: { step: 2 } }, { ...FINISH, usage }], [START, { ...FINISH, usage }]]);
+  await run({ text: "First", history: [] });
+  const { durable } = await run({ text: "Edited", history: [] });
+  assert.deepEqual(received[1].messages.map((message: any) => message.content), ["Edited"]);
+  assert.deepEqual(received[1].state, { step: 2 });
+  assert.equal(durable.findLast((event) => event.type === "session.usage")!.data.input_tokens, 20);
+});
+
+test("a call a stopped turn left open is closed before the agent reads it again", async (t) => {
+  const call = [{ type: "TOOL_CALL_START", toolCallId: "c1", toolCallName: "pick_color" }, { type: "TOOL_CALL_ARGS", toolCallId: "c1", delta: "{}" }, { type: "TOOL_CALL_END", toolCallId: "c1" }];
+  const { run, runtime, received } = await canned(t, [[START, ...call, FINISH], says("Fine.")]);
+  const clientTools = [{ name: "pick_color", description: "", input_schema: { type: "object", properties: {} } }];
+  assert.equal((await run({ text: "Pick one", clientTools })).outcome.status, "requires_action");
+  await runtime.interrupt("t1");
+  await run({ text: "Never mind", clientTools });
+  const messages: any[] = received[1].messages;
+  assert.deepEqual(messages.map((message) => message.role), ["user", "assistant", "tool", "user"]);
+  assert.equal(messages[2].toolCallId, "c1");
 });

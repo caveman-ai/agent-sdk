@@ -13,7 +13,7 @@ import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { jsonResponse, stripTrailingSlashes, type AgentProtocol, type ProtocolHost } from "./protocols/protocol.ts";
 import type { ThreadRuntime } from "./thread-runtime.ts";
-import { assertSafeThreadId, type ThreadRecord } from "./thread-store.ts";
+import { assertSafeThreadId, unlessThreadExists, type ThreadRecord } from "./thread-store.ts";
 import { CavemanError, isEphemeralEvent, type InteractionMode } from "./types.ts";
 
 /** Who a request is from. */
@@ -31,6 +31,11 @@ export interface AgentServerOptions {
    * thread's id comes from the client, so without it any caller can read and continue any thread.
    */
   readonly authenticate?: (request: Request) => Caller | null | Promise<Caller | null>;
+  /**
+   * Web origins whose pages may call the server from somewhere else, e.g. `["https://app.example.com"]`. They sign in
+   * with a header: cookies are not accepted across origins. None by default.
+   */
+  readonly allowedOrigins?: ReadonlyArray<string>;
   /** Optional base path prefix stripped before routing (e.g. `"/api/agent"`). */
   readonly basePath?: string;
   /** Optional non-empty bearer token. When set, every request must send `Authorization: Bearer <token>`. */
@@ -60,6 +65,7 @@ function json(body: unknown, status = 200): Response {
 const STATUS_OF: Readonly<Record<string, number>> = {
   input_invalid: 400,
   thread_not_found: 404,
+  thread_exists: 409,
   thread_busy: 409,
   asks_open: 409,
   ask_not_open: 409,
@@ -145,12 +151,13 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
       runtime,
       owns,
       assertOwned,
+      allowsOrigin: (origin) => origins.has(origin),
       json: () => readJsonBody(request, maxBodyBytes),
       run: async (threadId, input) => {
         if (!(await owns(threadId))) {
           // Someone else's thread and one just taken by someone else read the same: not theirs.
           if (await runtime.getThread(threadId)) throw notFound(threadId);
-          await runtime.createThread({ id: threadId, ...(caller === undefined ? {} : { metadata: { owner: caller.owner } }) });
+          await runtime.createThread({ id: threadId, ...(caller === undefined ? {} : { metadata: { owner: caller.owner } }) }).catch(unlessThreadExists);
           await assertOwned(threadId);
         }
         return runtime.run(threadId, input);
@@ -158,6 +165,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     };
   };
 
+  const origins = new Set(options.allowedOrigins ?? []);
   const discovery = new Map((options.protocols ?? []).flatMap((protocol) => Object.entries(protocol.discovery ?? {})));
 
   const pathOf = (url: URL): string => {
@@ -165,8 +173,34 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     return stripTrailingSlashes(path) || "/";
   };
 
-  /** Who a request is from, or its answer when that is known before its body is read: a public document, or a refusal. */
+  /** Lets the page that asked read the answer, when its origin is an allowed one. */
+  const readable = (request: Request, response: Response): Response => {
+    if (origins.size === 0) return response;
+    const headers = new Headers(response.headers);
+    headers.append("vary", "origin");
+    const origin = request.headers.get("origin");
+    if (origin !== null && origins.has(origin)) {
+      headers.set("access-control-allow-origin", origin);
+      headers.set("access-control-expose-headers", "*");
+    }
+    return new Response(response.body, { status: response.status, headers });
+  };
+
+  /**
+   * Who a request is from, or its answer when that is known before its body is read: whether a page may ask at all
+   * (browsers ask that without credentials), a public document, or a refusal.
+   */
   const screen = async (request: Request): Promise<Response | Caller | undefined> => {
+    if (request.method === "OPTIONS" && origins.has(request.headers.get("origin") ?? "") && request.headers.has("access-control-request-method")) {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "access-control-allow-methods": "GET, POST, DELETE",
+          "access-control-allow-headers": request.headers.get("access-control-request-headers") ?? "",
+          "access-control-max-age": "600",
+        },
+      });
+    }
     const document = request.method === "GET" ? discovery.get(pathOf(new URL(request.url))) : undefined;
     if (document !== undefined) return jsonResponse(document, 200, { "cache-control": "public, max-age=300" });
     const caller = await callerOf(request);
@@ -175,7 +209,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
 
   const handleFetch = async (request: Request): Promise<Response> => {
     const screened = await screen(request);
-    return screened instanceof Response ? screened : handleFor(request, screened);
+    return readable(request, screened instanceof Response ? screened : await handleFor(request, screened));
   };
 
   const handleFor = async (request: Request, caller: Caller | undefined): Promise<Response> => {
@@ -514,10 +548,12 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
         }
         const method = req.method ?? "GET";
         // Authenticate BEFORE reading or buffering any request body bytes.
-        const screened = await screen(new Request(url, { method, headers }));
+        const asked = new Request(url, { method, headers });
+        const screened = await screen(asked);
         if (screened instanceof Response) {
-          res.writeHead(screened.status, Object.fromEntries(screened.headers));
-          res.end(await screened.text());
+          const answer = readable(asked, screened);
+          res.writeHead(answer.status, Object.fromEntries(answer.headers));
+          res.end(await answer.text());
           req.resume();
           return;
         }
@@ -546,7 +582,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
           signal: controller.signal,
           ...(body && body.length > 0 ? { body: new Uint8Array(body) } : {}),
         });
-        const response = await handleFor(request, screened);
+        const response = readable(request, await handleFor(request, screened));
         res.statusCode = response.status;
         response.headers.forEach((value, key) => res.setHeader(key, value));
         if (!response.body) {

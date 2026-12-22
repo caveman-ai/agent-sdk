@@ -84,9 +84,11 @@ export function createAgUiBackend(options: AgUiBackendOptions): ThreadBackend {
     },
 
     async runTurn(ctx: BackendTurnContext): Promise<BackendTurnOutcome> {
-      const known = ctx.historyReplaced ? undefined : conversations.get(ctx.thread.id);
+      const known = conversations.get(ctx.thread.id);
       const conversation = known ?? { messages: told(ctx.priorMessages), state: options.initialState ?? {}, usage: ZERO_USAGE };
       conversations.set(ctx.thread.id, conversation);
+      // Only what was said is edited: the state is shared with the agent, and what it cost was spent.
+      if (ctx.historyReplaced) conversation.messages = told(ctx.priorMessages);
       conversation.messages.push({ id: ctx.inputId, role: "user", content: ctx.text });
 
       const callers = new Set(ctx.clientTools.map((tool) => tool.name));
@@ -94,56 +96,64 @@ export function createAgUiBackend(options: AgUiBackendOptions): ThreadBackend {
       let resume: Array<Json> | undefined;
       let forwardedProps = options.forwardedProps ?? {};
       let text = "";
-      for (let n = 1; ; n++) {
-        const input = {
-          threadId: ctx.thread.id,
-          runId: `${ctx.turnId}_${n}`,
-          protocolVersion: AG_UI_VERSION,
-          messages: conversation.messages,
-          // Agents from before 1.0 refuse a run that leaves any of these out.
-          tools: ctx.clientTools.map(({ name, description, input_schema }) => ({ name, description, parameters: input_schema })),
-          context: [ctx.systemContext, ctx.developerContext].flatMap((value) => (value === undefined ? [] : [{ description: "Context for this message", value }])),
-          state: conversation.state ?? {},
-          forwardedProps,
-          ...(resume === undefined ? {} : { resume }),
-        };
-        const teller = createRunTeller(ctx, conversation);
-        const reader = createAgUiReader();
-        for await (const frame of readFrames(await post(input, ctx.signal))) for (const event of reader.take(frame)) await teller.tell(event);
-        for (const event of reader.end()) await teller.tell(event);
-        const end = teller.end();
-        [resume, forwardedProps] = [undefined, options.forwardedProps ?? {}];
-        text = teller.text() || text;
-        if (end.usage !== undefined) {
-          usage = addUsage(usage, end.usage);
-          conversation.usage = addUsage(conversation.usage, end.usage);
-          await ctx.emitDurable("session.usage", conversation.usage);
-        }
+      try {
+        for (let n = 1; ; n++) {
+          const input = {
+            threadId: ctx.thread.id,
+            runId: `${ctx.turnId}_${n}`,
+            protocolVersion: AG_UI_VERSION,
+            messages: conversation.messages,
+            // Agents from before 1.0 refuse a run that leaves any of these out.
+            tools: ctx.clientTools.map(({ name, description, input_schema }) => ({ name, description, parameters: input_schema })),
+            context: [ctx.systemContext, ctx.developerContext].flatMap((value) => (value === undefined ? [] : [{ description: "Context for this message", value }])),
+            state: conversation.state ?? {},
+            forwardedProps,
+            ...(resume === undefined ? {} : { resume }),
+          };
+          const teller = createRunTeller(ctx, conversation);
+          const reader = createAgUiReader();
+          for await (const frame of readFrames(await post(input, ctx.signal))) for (const event of reader.take(frame)) await teller.tell(event);
+          for (const event of reader.end()) await teller.tell(event);
+          const end = teller.end();
+          [resume, forwardedProps] = [undefined, options.forwardedProps ?? {}];
+          text = teller.text() || text;
+          if (end.usage !== undefined) {
+            usage = addUsage(usage, end.usage);
+            conversation.usage = addUsage(conversation.usage, end.usage);
+            await ctx.emitDurable("session.usage", conversation.usage);
+          }
 
-        if (end.outcome?.type === "cancelled") return { stopReason: "interrupted", text, usage };
-        if (end.outcome?.type === "interrupt") {
-          const interrupts: ReadonlyArray<Json> = Array.isArray(end.outcome.interrupts) ? end.outcome.interrupts.filter(isRecord) : [];
-          if (interrupts.length === 0) throw new CavemanError("protocol_error", "The AG-UI agent interrupted without saying what for.");
-          // Together: one run of ours ends when all of them are asked.
-          resume = await Promise.all(interrupts.map((interrupt) => answerInterrupt(ctx, conversation, interrupt)));
-          continue;
+          if (end.outcome?.type === "cancelled") {
+            closeCalls(conversation);
+            return { stopReason: "interrupted", text, usage };
+          }
+          if (end.outcome?.type === "interrupt") {
+            const interrupts: ReadonlyArray<Json> = Array.isArray(end.outcome.interrupts) ? end.outcome.interrupts.filter(isRecord) : [];
+            if (interrupts.length === 0) throw new CavemanError("protocol_error", "The AG-UI agent interrupted without saying what for.");
+            // Together: one run of ours ends when all of them are asked.
+            resume = await Promise.all(interrupts.map((interrupt) => answerInterrupt(ctx, conversation, interrupt)));
+            continue;
+          }
+          if (end.customInterrupts.length > 0) {
+            const answers = await Promise.all(end.customInterrupts.map((interrupt) => answerCustomInterrupt(ctx, conversation, interrupt)));
+            // Agents that ask this way take one answer this way, and some take no other; several need naming.
+            if (answers.length > 1) resume = answers;
+            else forwardedProps = { ...(isRecord(options.forwardedProps) ? options.forwardedProps : {}), command: { resume: answers[0]!.payload } };
+            continue;
+          }
+          // Calls to its own tools the agent left open are its own to finish.
+          const pending = teller.unanswered().filter((call) => callers.has(call.name));
+          if (pending.length === 0) return { stopReason: "end_turn", text, usage };
+          const results = await Promise.all(pending.map(({ id, name, input: args }) => ctx.requestTool({ name, input: args, tool_use_id: id })));
+          for (const [i, { content, isError }] of results.entries()) {
+            const { id } = pending[i]!;
+            conversation.messages.push({ id: `${id}:result`, role: "tool", toolCallId: id, content, ...(isError ? { error: content } : {}) });
+            await ctx.emitDurable("agent.tool_result", { tool_use_id: id, is_error: isError, output: content, turn_id: ctx.turnId });
+          }
         }
-        if (end.customInterrupts.length > 0) {
-          const answers = await Promise.all(end.customInterrupts.map((interrupt) => answerCustomInterrupt(ctx, conversation, interrupt)));
-          // Agents that ask this way take one answer this way, and some take no other; several need naming.
-          if (answers.length > 1) resume = answers;
-          else forwardedProps = { ...(isRecord(options.forwardedProps) ? options.forwardedProps : {}), command: { resume: answers[0]!.payload } };
-          continue;
-        }
-        // Calls to its own tools the agent left open are its own to finish.
-        const pending = teller.unanswered().filter((call) => callers.has(call.name));
-        if (pending.length === 0) return { stopReason: "end_turn", text, usage };
-        const results = await Promise.all(pending.map(({ id, name, input: args }) => ctx.requestTool({ name, input: args, tool_use_id: id })));
-        for (const [i, { content, isError }] of results.entries()) {
-          const { id } = pending[i]!;
-          conversation.messages.push({ id: `${id}:result`, role: "tool", toolCallId: id, content, ...(isError ? { error: content } : {}) });
-          await ctx.emitDurable("agent.tool_result", { tool_use_id: id, is_error: isError, output: content, turn_id: ctx.turnId });
-        }
+      } catch (failure) {
+        closeCalls(conversation);
+        throw failure;
       }
     },
 
@@ -151,6 +161,17 @@ export function createAgUiBackend(options: AgUiBackendOptions): ThreadBackend {
       conversations.delete(threadId);
     },
   };
+}
+
+/** Gives the calls a stopped turn left open a result: models refuse to read on from a call with none. */
+function closeCalls(conversation: Conversation): void {
+  const answered = new Set(conversation.messages.map((message) => message.toolCallId));
+  conversation.messages = conversation.messages.flatMap((message) => [
+    message,
+    ...(message.toolCalls ?? [])
+      .filter((call: Json) => !answered.has(call.id))
+      .map((call: Json) => ({ id: `${call.id}:result`, role: "tool", toolCallId: call.id, content: "The turn stopped before this call finished.", error: "Stopped." })),
+  ]);
 }
 
 /** The JSON of each server-sent event. */
@@ -468,6 +489,7 @@ async function answerCustomInterrupt(ctx: BackendTurnContext, conversation: Conv
 /** A person answers in words; the agent's schema may want a number or a yes. */
 function typed(value: unknown, property: unknown): unknown {
   const type = isRecord(property) ? property.type : undefined;
+  if (Array.isArray(value)) return value.map((item) => typed(item, isRecord(property) ? property.items : undefined));
   if (typeof value !== "string") return value;
   if ((type === "number" || type === "integer") && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
   if (type === "boolean" && /^(?:true|yes|false|no)$/i.test(value.trim())) return /^(?:true|yes)$/i.test(value.trim());

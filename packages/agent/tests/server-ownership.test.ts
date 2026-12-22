@@ -1,15 +1,19 @@
 // A thread's id comes from the client, so who may use it cannot.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createAgentServer, createThreadRuntime, type AgentServer } from "../src/index.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAgentServer, createThreadRuntime, JsonlThreadStore, type AgentServer, type AgentServerOptions, type ThreadStore } from "../src/index.ts";
 import { a2a, agUi, aiSdk, mcp } from "../src/protocols/index.ts";
 import { billing, refundTool, scriptedBackend } from "./support/scripted-agent.ts";
 
 const PEOPLE: Readonly<Record<string, string>> = { "Bearer ada-key": "ada", "Bearer bob-key": "bob" };
 
-const serverOf = (script: Parameters<typeof scriptedBackend>[0], agent = billing()) => {
-  const runtime = createThreadRuntime({ backend: scriptedBackend(script, agent).backend, coalesceMs: 0 });
+const serverOf = (script: Parameters<typeof scriptedBackend>[0], agent = billing(), store?: ThreadStore, options: Pick<AgentServerOptions, "allowedOrigins"> = {}) => {
+  const runtime = createThreadRuntime({ backend: scriptedBackend(script, agent).backend, coalesceMs: 0, ...(store === undefined ? {} : { store }) });
   const server = createAgentServer({
+    ...options,
     runtime,
     authenticate: (request) => {
       const owner = PEOPLE[request.headers.get("authorization") ?? ""];
@@ -82,4 +86,42 @@ test("a body over the limit is refused", async () => {
   const server = createAgentServer({ runtime, protocols: [aiSdk()], maxBodyBytes: 1024 });
   const response = await server.fetch(new Request("http://x/ai-sdk", { method: "POST", body: JSON.stringify(chat("t", "x".repeat(4096))) }));
   assert.equal(response.status, 413);
+});
+
+test("two first requests for one new thread make it once, for whoever was first", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "caveman-owner-test-"));
+  try {
+    const { runtime, server } = serverOf([{ text: "Hello." }, { text: "Hello." }], billing(), new JsonlThreadStore({ dir }));
+    const [ada, bob] = await Promise.all([as(server, "ada")("POST", "/ai-sdk", chat("new", "Hi")), as(server, "bob")("POST", "/ai-sdk", chat("new", "Hi"))]);
+    assert.deepEqual([ada!.status, bob!.status].sort(), [200, 404]);
+    assert.equal((await runtime.getThread("new"))!.metadata!.owner, ada!.status === 200 ? "ada" : "bob");
+    const again = await Promise.all([1, 2].map(() => as(server, "ada")("POST", "/ai-sdk", chat("twice", "Hi"))));
+    assert.deepEqual(again.map(({ status }) => status).sort(), [200, 409], "one run at a time");
+    assert.equal((await as(server, "ada")("POST", "/threads", { id: "twice" })).status, 409);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a page of an allowed origin may ask and read; any other may not", async () => {
+  const { server } = serverOf([{ text: "Hello." }], billing(), undefined, { allowedOrigins: ["https://app.example"] });
+  const preflight = (origin: string) =>
+    server.fetch(new Request("http://x/mcp", { method: "OPTIONS", headers: { origin, "access-control-request-method": "POST", "access-control-request-headers": "authorization,content-type" } }));
+  const allowed = await preflight("https://app.example");
+  assert.equal(allowed.status, 204, "a preflight carries no credentials");
+  assert.equal(allowed.headers.get("access-control-allow-origin"), "https://app.example");
+  assert.equal(allowed.headers.get("access-control-allow-headers"), "authorization,content-type");
+  const other = await preflight("https://other.example");
+  assert.equal(other.status, 401);
+  assert.equal(other.headers.get("access-control-allow-origin"), null);
+
+  const post = (path: string, origin: string, body: unknown, authorization = "Bearer ada-key") =>
+    server.fetch(new Request(`http://x${path}`, { method: "POST", headers: { origin, authorization }, body: JSON.stringify(body) }));
+  const chatted = await post("/ai-sdk", "https://app.example", chat("c1", "Hi"));
+  assert.equal(chatted.headers.get("access-control-allow-origin"), "https://app.example");
+  assert.match(await chatted.text(), /"finishReason":"stop"/);
+  const ping = { jsonrpc: "2.0", id: 1, method: "ping" };
+  assert.equal((await post("/mcp", "https://app.example", ping)).status, 200);
+  assert.equal((await post("/mcp", "https://other.example", ping)).status, 403);
+  assert.equal((await post("/mcp", "https://app.example", ping, "Bearer nobody")).status, 401);
 });

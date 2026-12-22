@@ -114,7 +114,8 @@ async function call(host: ProtocolHost, id: unknown, method: string, params: Rec
       const frames = encodeRun(run, encoder);
       if (params.configuration?.returnImmediately === true) {
         await frames.next();
-        void drain(frames);
+        // How it ends is the task's to say, whenever the caller reads it.
+        void drain(frames).catch(() => undefined);
       } else await drain(frames);
       return answer({ task: await readTask(host, taskId, params.configuration?.historyLength) });
     }

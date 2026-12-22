@@ -219,3 +219,33 @@ test("leaving a run early says so to whoever waits on its outcome, and the turn 
   const said = async () => (await runtime.getEventsAfter("t1", 0)).filter((event) => event.type === "agent.message").map((event) => event.data.text);
   while (!(await said()).includes("It is paid.")) await new Promise((resolve) => setTimeout(resolve, 10));
 });
+
+test("a message queued behind a run has a turn of its own, which is not the run's", async () => {
+  const refund = refundTool();
+  const { runtime } = runtimeOf([{ calls: [{ id: "c1", name: "issue_refund", input: { id: "4411" } }] }, { text: "Refunded." }, { text: "In May." }], billing([refund.tool]));
+  const first = await collect(await runtime.run("t1", { text: "Refund 4411" }));
+  await runtime.send("t1", "When was it paid?");
+  const second = await collect(await runtime.run("t1", { replies: [{ type: "user.approval", ask_id: first.outcome.asks[0]!.ask_id, decision: "allow" }] }));
+  assert.equal(second.outcome.text, "Refunded.");
+  assert.equal(second.types.filter((type) => type === "turn.terminal").length, 1);
+  while (!(await runtime.getEventsAfter("t1", 0)).some((event) => event.type === "agent.message" && event.data.text === "In May.")) await new Promise((resolve) => setTimeout(resolve, 10));
+});
+
+test("a finished subagent's thread, gone on with directly, asks its own caller", async () => {
+  const refund = refundTool();
+  const { runtime } = runtimeOf(
+    [
+      { calls: [{ id: "p1", name: "delegate_subagent", input: { title: "Helper", prompt: "Look into 4411" } }] },
+      { text: "Looked." },
+      { text: "All done." },
+      { calls: [{ id: "c1", name: "issue_refund", input: { id: "4411" } }] },
+    ],
+    billing([refund.tool]),
+  );
+  assert.equal((await collect(await runtime.run("t1", { text: "Have it looked into" }))).outcome.text, "All done.");
+  const child = (await runtime.listThreads()).find((thread) => thread.parentThreadId === "t1")!;
+  const { outcome } = await collect(await runtime.run(child.id, { text: "Now refund it" }));
+  assert.equal(outcome.status, "requires_action");
+  assert.equal(runtime.getOpenAsks("t1").length, 0);
+  await runtime.close();
+});

@@ -17,8 +17,6 @@ export interface McpServerOptions {
   /** What the agent does and when to use it: the calling model reads this. */
   readonly description: string;
   readonly version?: string;
-  /** Web origins that may call it. A browser's request from any other is refused; requests that are not a browser's carry none. */
-  readonly allowedOrigins?: ReadonlyArray<string>;
   /** Where the endpoint lives under the server's base path. Default `/mcp`. */
   readonly path?: string;
 }
@@ -43,7 +41,6 @@ export function mcp(options: McpServerOptions): AgentProtocol {
   const path = options.path ?? "/mcp";
   const answerName = `${options.name}_answer`;
   if (!isValidToolName(answerName)) throw invalid(`MCP tool name ${JSON.stringify(options.name)} is not a valid tool name.`);
-  const origins = new Set(options.allowedOrigins ?? []);
   /** Calls still running, by session and request, for `notifications/cancelled` to stop. */
   const inFlight = new Map<string, AbortController>();
 
@@ -76,6 +73,7 @@ export function mcp(options: McpServerOptions): AgentProtocol {
                 ask_id: { type: "string" },
                 approved: { type: "boolean", description: "For an approval." },
                 text: { type: "string", description: "For a question, or why an approval is refused." },
+                answers: { type: "object", description: "For several questions asked together: each one's answer by its id, a string or a list of them." },
               },
               required: ["ask_id"],
             },
@@ -124,7 +122,8 @@ export function mcp(options: McpServerOptions): AgentProtocol {
     async handle({ request, path: requested, host }) {
       if (requested !== path) return undefined;
       const origin = request.headers.get("origin");
-      if (origin !== null && !origins.has(origin)) return jsonResponse(error(null, -32600, "This origin is not allowed."), 403);
+      // MCP has servers refuse pages they do not know. Requests that are not a browser's carry no origin.
+      if (origin !== null && !host.allowsOrigin(origin)) return jsonResponse(error(null, -32600, "This origin is not allowed."), 403);
       // No stream of its own to open and no session to end: every answer comes on the request that asked.
       if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
       const version = request.headers.get("mcp-protocol-version");
@@ -171,7 +170,7 @@ function answersFor(asks: ReadonlyArray<Ask>, answers: ReadonlyArray<Record<stri
       const ask = open.get(answer.ask_id);
       if (ask === undefined) return lateReply(String(answer.ask_id));
       if (ask.kind === "tool") return declined(ask, "This caller cannot run that tool.");
-      return ask.kind === "approval" ? approvalReply(ask, answer.approved === true, answer.text) : questionReply(ask, answer.text ?? "");
+      return ask.kind === "approval" ? approvalReply(ask, answer.approved === true, answer.text) : questionReply(ask, answer.answers === undefined ? (answer.text ?? "") : answer);
     }),
   };
 }

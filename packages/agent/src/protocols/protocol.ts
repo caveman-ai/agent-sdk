@@ -20,6 +20,8 @@ export interface ProtocolHost {
   readonly assertOwned: (threadId: string) => Promise<void>;
   /** Whether a thread exists that the caller owns. */
   readonly owns: (threadId: string) => Promise<boolean>;
+  /** Whether the server lets pages of this web origin call it, for a protocol that has to refuse the others. */
+  readonly allowsOrigin: (origin: string) => boolean;
   /** The request body as JSON, within the server's size limit. */
   readonly json: () => Promise<Record<string, any>>;
 }

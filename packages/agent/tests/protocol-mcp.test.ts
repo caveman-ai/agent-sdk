@@ -43,6 +43,17 @@ test("what the agent asks comes back as asks, and the answer tool goes on", asyn
   }
 });
 
+test("questions asked together are answered one by one", async (t) => {
+  const questions = [{ id: "region", header: "Region", question: "Which region?", options: [{ label: "EU" }, { label: "US" }] }, { id: "channels", header: "Channels", question: "Which channels?", multi_select: true, options: [{ label: "beta" }, { label: "stable" }] }];
+  const { client, seen } = await start(t, [{ calls: [{ id: "c1", name: "ask_user_question", input: { questions } }] }, { text: "Set." }]);
+  const { structuredContent: asked } = await call(client, "billing", { message: "Set it up" });
+  assert.deepEqual(asked.asks[0].questions.map((question: any) => question.id), ["region", "channels"]);
+  await call(client, "billing_answer", { thread_id: asked.thread_id, answers: [{ ask_id: asked.asks[0].ask_id, answers: { region: "EU", channels: ["beta", "stable"] } }] });
+  const told = seen[1]!.results[0]!.text;
+  assert.match(told, /region[^]*EU[^]*channels[^]*beta[^]*stable/);
+  assert.doesNotMatch(told, /EU, beta/);
+});
+
 test("a mistake is a result the calling model can read", async (t) => {
   const { client } = await start(t, []);
   assert.match((await call(client, "billing_answer", { thread_id: "nope", answers: [] })).content[0].text, /not found/i);

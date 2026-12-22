@@ -53,6 +53,8 @@ const server = createAgentServer({ runtime, basePath: "/api/chat", protocols: [a
 export const POST = server.fetch;
 ```
 
+If your interface is served from another origin, name it: `createAgentServer({ allowedOrigins: ["https://app.example.com"], ... })`. Its requests sign in with a header, as cookies are not accepted across origins.
+
 To serve an agent that runs on Caveman Cloud, use `createCloudBackend({ apiKey, deployment: "billing" })` as the backend. Nothing else changes.
 
 <Warning>
@@ -150,5 +152,5 @@ To add a protocol, implement `AgentProtocol`. `createPartAssembler` turns a run'
 - Messages carry text. Images and files in a message are skipped.
 - **AG-UI:** served over SSE, not Protobuf. The agent reads the client's `state` and does not write to it.
 - **A2A:** JSON-RPC, versions 1.0 and 0.3. `ListTasks` and push notifications return their standard "not supported" errors. Anyone can read the agent card, even when the server needs credentials: set `bearerAuth` so it tells callers to send a token.
-- **MCP:** streamable HTTP. A browser's request is refused unless its origin is in `allowedOrigins`.
+- **MCP:** streamable HTTP. A browser's request is refused unless its origin is in the server's `allowedOrigins`, even when the page is on the same origin.
 - **ACP:** version 1.

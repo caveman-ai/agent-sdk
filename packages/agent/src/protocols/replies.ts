@@ -21,15 +21,18 @@ export const toolReply = (ask: Ask, output: unknown, isError = false): AskReply 
   is_error: isError,
 });
 
+/** An answer's words. Whoever asked for a number or a yes reads it back out of them. */
+const wordsOf = (value: unknown): string | undefined =>
+  typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : undefined;
+
 /** Text, or answers by question id (bare, or under `answers`). */
 export function questionReply(ask: QuestionAsk, answer: unknown): AskReply {
   const given = isRecord(answer) && isRecord(answer.answers) ? answer.answers : answer;
   const answers: Record<string, string | ReadonlyArray<string>> = {};
   if (isRecord(given)) {
     for (const { id } of ask.questions ?? []) {
-      const value = given[id];
-      if (typeof value === "string") answers[id] = value;
-      else if (Array.isArray(value)) answers[id] = value.map(String);
+      const words = Array.isArray(given[id]) ? given[id].map(String) : wordsOf(given[id]);
+      if (words !== undefined) answers[id] = words;
     }
   }
   const text =
