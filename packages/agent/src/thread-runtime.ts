@@ -280,6 +280,14 @@ const newThreadState = (initialized: boolean, seq: number): ActiveThreadState =>
 
 const REPLY_TYPE = { approval: "user.approval", question: "user.answer", tool: "user.tool_result" } as const;
 
+/** Answers by question id. They come from outside, so they are checked before a turn reads them. */
+export const isAnswers = (value: unknown): value is NonNullable<Extract<AskReply, { type: "user.answer" }>["answers"]> =>
+  typeof value === "object" && value !== null && !Array.isArray(value) &&
+  Object.values(value).every((answer) => typeof answer === "string" || (Array.isArray(answer) && answer.every((item) => typeof item === "string")));
+
+const isReplyTo = (ask: Ask, reply: AskReply): boolean =>
+  REPLY_TYPE[ask.kind] === reply.type && (reply.type !== "user.answer" || reply.answers === undefined || isAnswers(reply.answers));
+
 /** The conversation a thread's events tell, from the last time its history was replaced. */
 function historyOf(events: ReadonlyArray<SessionEvent>): Array<HistoryMessage> {
   let messages: Array<HistoryMessage> = [];
@@ -1030,7 +1038,7 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
 
     reply(threadId: string, reply: AskReply): boolean {
       const pending = threads.get(threadId)?.pendingAsks.get(reply.ask_id);
-      if (pending === undefined || REPLY_TYPE[pending.ask.kind] !== reply.type) return false;
+      if (pending === undefined || !isReplyTo(pending.ask, reply)) return false;
       pending.settle(reply, "caller");
       return true;
     },
@@ -1069,9 +1077,9 @@ export function createThreadRuntime(options: ThreadRuntimeOptions): ThreadRuntim
       if (unanswered.length > 0) {
         throw new CavemanError("asks_open", `Thread ${threadId} waits on an answer to ${unanswered.map((ask) => ask.ask_id).join(", ")}.`);
       }
-      const mismatched = asks.find((ask) => REPLY_TYPE[ask.kind] !== answered.get(ask.ask_id)!.type);
+      const mismatched = asks.find((ask) => !isReplyTo(ask, answered.get(ask.ask_id)!));
       if (mismatched !== undefined) {
-        throw new CavemanError("input_invalid", `Ask ${mismatched.ask_id} takes a ${REPLY_TYPE[mismatched.kind]}.`);
+        throw new CavemanError("input_invalid", `Ask ${mismatched.ask_id} takes a ${REPLY_TYPE[mismatched.kind]}${mismatched.kind === "question" ? ", with a string or a list of strings for each question it answers" : ""}.`);
       }
       if (text !== undefined && state.running && asks.length === 0) {
         throw new CavemanError("thread_busy", `Thread ${threadId} is running a turn.`);

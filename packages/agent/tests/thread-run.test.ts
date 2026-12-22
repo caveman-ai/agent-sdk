@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createThreadRuntime, JsonlThreadStore, type ThreadRun, type ThreadStore } from "../src/index.ts";
+import { createAgentServer, createThreadRuntime, JsonlThreadStore, type ThreadRun, type ThreadStore } from "../src/index.ts";
 import type { LiveSessionEvent } from "../src/types.ts";
 import { billing, lookupInvoice, refundTool, scriptedBackend, until, type ScriptedMessage } from "./support/scripted-agent.ts";
 
@@ -227,6 +227,26 @@ test("a question left blank beside answered ones stays blank", async () => {
   const { outcome } = await collect(await runtime.run("t1", { text: "Set it up" }));
   await collect(await runtime.run("t1", { replies: [{ type: "user.answer", ask_id: outcome.asks[0]!.ask_id, text: "EU", answers: { region: "EU" } }] }));
   assert.deepEqual(JSON.parse(seen[1]!.results[0]!.text).answers.map((answer: any) => answer.questionId), ["region"]);
+});
+
+test("an answer of the wrong shape is refused, and the question stays open", async () => {
+  const options = [{ label: "a" }, { label: "b" }];
+  const questions = [{ id: "region", header: "Region", question: "Which region?", options }];
+  const { runtime, seen } = runtimeOf([{ calls: [{ id: "c1", name: "ask_user_question", input: { questions } }] }, { text: "Set." }]);
+  const server = createAgentServer({ runtime });
+  const { outcome } = await collect(await runtime.run("t1", { text: "Set it up" }));
+  const ask_id = outcome.asks[0]!.ask_id;
+  const post = (answers: unknown) => server.fetch(new Request("http://x/threads/t1/actions", { method: "POST", body: JSON.stringify({ action: "answer", askId: ask_id, text: "EU", answers }) }));
+  for (const region of [null, 3, { name: "EU" }, ["EU", 3]]) {
+    const reply = { type: "user.answer" as const, ask_id, text: "EU", answers: { region } as any };
+    await assert.rejects(runtime.run("t1", { replies: [reply] }), { code: "input_invalid" });
+    assert.equal(runtime.reply("t1", reply), false);
+    assert.equal((await post({ region })).status, 400);
+  }
+  assert.equal(runtime.getOpenAsks("t1").length, 1);
+  assert.equal((await post({ region: ["EU"] })).status, 200);
+  await until("the turn goes on", () => seen.length === 2);
+  assert.match(seen[1]!.results[0]!.text, /EU/);
 });
 
 test("a message queued behind a run has a turn of its own, which is not the run's", async () => {

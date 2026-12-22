@@ -12,7 +12,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { jsonResponse, stripTrailingSlashes, type AgentProtocol, type ProtocolHost } from "./protocols/protocol.ts";
-import type { ThreadRuntime } from "./thread-runtime.ts";
+import { isAnswers, type ThreadRuntime } from "./thread-runtime.ts";
 import { assertSafeThreadId, unlessThreadExists, type ThreadRecord } from "./thread-store.ts";
 import { CavemanError, isEphemeralEvent, type InteractionMode } from "./types.ts";
 
@@ -455,9 +455,11 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
             return json({ ok }, ok ? 200 : 404);
           }
           case "answer": {
+            const answers = body.answers ?? undefined;
+            if (answers !== undefined && !isAnswers(answers)) throw new CavemanError("input_invalid", "answers takes a string or a list of strings by question id.");
             const ok = runtime.answerQuestion(threadId, String(body.askId ?? ""), {
               text: typeof body.text === "string" ? body.text : "",
-              ...(typeof body.answers === "object" && body.answers !== null ? { answers: body.answers } : {}),
+              ...(answers === undefined ? {} : { answers }),
             });
             return json({ ok }, ok ? 200 : 404);
           }
