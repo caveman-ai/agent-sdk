@@ -99,6 +99,12 @@ export function sse(
 export const jsonResponse = (body: unknown, status = 200, headers: Readonly<Record<string, string>> = {}): Response =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers } });
 
+export function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 /** A run's failure in words a person can read. */
 export const failureOf = (outcome: ThreadRunOutcome): { readonly code: string; readonly message: string } =>
   outcome.error ?? { code: "turn_failed", message: "The agent's turn failed." };

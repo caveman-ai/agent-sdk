@@ -11,7 +11,7 @@
  */
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { jsonResponse, type AgentProtocol, type ProtocolHost } from "./protocols/protocol.ts";
+import { jsonResponse, stripTrailingSlashes, type AgentProtocol, type ProtocolHost } from "./protocols/protocol.ts";
 import type { ThreadRuntime } from "./thread-runtime.ts";
 import { assertSafeThreadId, type ThreadRecord } from "./thread-store.ts";
 import { CavemanError, isEphemeralEvent, type InteractionMode } from "./types.ts";
@@ -55,12 +55,6 @@ function json(body: unknown, status = 200): Response {
     status,
     headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
   });
-}
-
-function stripTrailingSlashes(value: string): string {
-  let end = value.length;
-  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
-  return end === value.length ? value : value.slice(0, end);
 }
 
 const STATUS_OF: Readonly<Record<string, number>> = {

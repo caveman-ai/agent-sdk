@@ -7,7 +7,7 @@ import type { ThreadRunInput, ThreadRunOutcome } from "../thread-runtime.ts";
 import { CavemanError, type Ask, type AskReply, type SessionEvent, type StopReason } from "../types.ts";
 import { fromV0_3Params, toV0_3, v0_3CardFields, V0_3_METHODS } from "./a2a-v0_3.ts";
 import { createPartAssembler, type RunPart } from "./parts.ts";
-import { encodeRun, failureOf, isRecord, jsonResponse, sse, type AgentProtocol, type ProtocolHost, type RunEncoder } from "./protocol.ts";
+import { encodeRun, failureOf, isRecord, jsonResponse, sse, stripTrailingSlashes, type AgentProtocol, type ProtocolHost, type RunEncoder } from "./protocol.ts";
 import { approvalReply, askMessage, declined, questionReply, questionSchema } from "./replies.ts";
 
 export const A2A_VERSION = "1.0";
@@ -187,13 +187,13 @@ async function startRun(host: ProtocolHost, params: Record<string, any>) {
   return { run, taskId: taskIdOf(threadId, run.turnId), encoder: createA2aEncoder(threadId, run.turnId) };
 }
 
-const YES = /^\s*(?:yes|y|approve|approved|allow)\s*[.!]?\s*$/i;
+const YES = /^(?:yes|y|approve|approved|allow)[.!]?$/i;
 
 /** One message answers everything the task waits on. An approval needs `{approved: true}` or a plain yes. */
 function replyTo(ask: Ask, text: string, data: unknown): AskReply {
   if (ask.kind === "tool") return declined(ask, "This caller cannot run that tool.");
   if (ask.kind === "question") return questionReply(ask, data ?? text);
-  const approved = isRecord(data) ? data.approved === true : YES.test(text);
+  const approved = isRecord(data) ? data.approved === true : YES.test(text.trim());
   return approvalReply(ask, approved, approved ? undefined : text);
 }
 
@@ -350,7 +350,7 @@ async function* watchTurn(host: ProtocolHost, threadId: string, turnId: string):
 }
 
 function agentCard(options: A2aOptions, path: string): Json {
-  const url = `${options.url.replace(/\/+$/, "")}${path}`;
+  const url = `${stripTrailingSlashes(options.url)}${path}`;
   return {
     name: options.name,
     description: options.description,

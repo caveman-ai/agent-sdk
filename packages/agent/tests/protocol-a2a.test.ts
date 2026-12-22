@@ -63,7 +63,7 @@ test("streams the task as it works", async (t) => {
 });
 
 test("an approval is input the task waits for: only a plain yes allows it", async (t) => {
-  for (const [reply, allowed] of [[["yes"], true], [["yes, but only half of it"], false], [["", { approved: true }], true]] as const) {
+  for (const [reply, allowed] of [[["yes"], true], [[" Approved!\n"], true], [["yes, but only half of it"], false], [[`yes${" ".repeat(200_000)}x`], false], [["", { approved: true }], true]] as const) {
     const refund = refundTool();
     const { client } = await start(t, [{ calls: [{ id: "c1", name: "issue_refund", input: { id: "4411" } }] }, { text: "Handled." }], billing([refund.tool]));
     const task = await send(client, "Refund 4411");
@@ -71,7 +71,9 @@ test("an approval is input the task waits for: only a plain yes allows it", asyn
     const asked = task.status!.message!.parts;
     assert.deepEqual(asked[0]!.content, { $case: "text", value: "Refund invoice 4411?" });
     assert.equal((asked[1]!.content as any).value.tool, "issue_refund");
+    const sent = performance.now();
     const done = await send(client, reply[0], { taskId: task.id, contextId: task.contextId }, reply[1]);
+    assert.ok(performance.now() - sent < 5_000, "a long answer is read as fast as a short one");
     assert.equal(done.id, task.id, "the same task goes on");
     assert.equal(done.status!.state, TaskState.TASK_STATE_COMPLETED);
     assert.deepEqual(refund.refunded, allowed ? ["4411"] : []);
