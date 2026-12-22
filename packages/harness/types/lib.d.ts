@@ -429,6 +429,7 @@ export interface PlanningHooks {
   askUserQuestion?: (
     questions: readonly UserQuestion[],
     signal: AbortSignal | undefined,
+    call: { readonly id: string },
   ) => Promise<readonly UserQuestionAnswer[]>;
   runSubagent?: (
     request: SubagentRequest,
