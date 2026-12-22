@@ -12,7 +12,7 @@ scaffolder (`@caveman-ai/create-agent`).
 
 | Path | Package | License | Role |
 |---|---|---|---|
-| `packages/agent/` | `@caveman-ai/agent` | Apache-2.0 | High-level SDK: `defineAgent`, `tool`, `skill`, `runInProcess`, `Caveman`, `Session`, deterministic `AGENT.md` -> `agent.json` compiler |
+| `packages/agent/` | `@caveman-ai/agent` | Apache-2.0 | High-level SDK: `defineAgent`, `tool`, `skill`, `runInProcess`, `Caveman`, `Session`, `ThreadRuntime`, wire protocols (`src/protocols/`), deterministic `AGENT.md` -> `agent.json` compiler |
 | `packages/harness/` | `@caveman-ai/harness` | Apache-2.0 | Harness loadout-driven loop (`HarnessSession`, `LocalEnv`, `DockerEnv`, `SandboxEnv`, MCP allowlist, `compact`/`exec`/`program`) |
 | `packages/protocol/` | `@caveman-ai/protocol` | MIT | Canonical `SessionEvent`, `UserEvent`, exit codes `0..6`, JSON schemas (`agent-build`, `eval-file`, `grader-registry`) |
 | `packages/evals/` | `@caveman-ai/evals` | MIT | 30 fail-closed TypeScript graders (deterministic, BLEU/ROUGE, localization F1, SSRF-pinned webhooks, bias-guarded LLM judges) |
@@ -36,6 +36,7 @@ pnpm test
 - **Byte-stable cache prefixes.** Agent builds compile deterministically; skill bodies load lazily on activation; MCP failures must never mutate the cached prefix.
 - **Secret isolation.** Subprocesses and stdio MCP servers use an explicit env allowlist (`inheritEnv: false`).
 - **Fail-closed graders & pricing.** Unknown grader types fail closed; local/framework counts stay `inferred` and never emit Cloud-verified savings.
+- **Protocols translate, the runtime decides.** A wire protocol in `packages/agent/src/protocols/` is a codec over `runtime.run()`. Turns, parking, history and tools stay in `thread-runtime.ts`, and each protocol is tested with its own published client.
 - **Durable parking exit codes.** Preserve exit codes `0..6` (`5` waiting, `6` idle) across `@caveman-ai/protocol` and `@caveman-ai/harness`.
 - **Scoped conventional commits** (`feat(harness): ...`, `fix(agent): ...`, `docs(repo): ...`).
 

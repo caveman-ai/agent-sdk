@@ -43,6 +43,18 @@ const result = await runInProcess({
 console.log(result.text, result.usage);
 ```
 
+## Serve it over open protocols
+
+Mount AG-UI, the AI SDK, A2A or MCP on `createAgentServer`, or serve an editor over ACP. `createAgUiBackend` runs an agent built with another framework the same way. See [Protocols & Frameworks](../../docs/protocols.mdx).
+
+```ts
+import { createAgentServer, createInProcessBackend, createThreadRuntime } from "@caveman-ai/agent";
+import { agUi, aiSdk } from "@caveman-ai/agent/protocols";
+
+const runtime = createThreadRuntime({ backend: createInProcessBackend({ agent: billing, model: "anthropic/claude-sonnet-4-6" }) });
+export const server = createAgentServer({ runtime, protocols: [agUi(), aiSdk()] });
+```
+
 ## Skills
 
 Give an agent skills: instructions it loads with the `load_skill` tool only when a task matches a skill's description.
