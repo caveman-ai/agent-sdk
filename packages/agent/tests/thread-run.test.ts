@@ -220,6 +220,15 @@ test("leaving a run early says so to whoever waits on its outcome, and the turn 
   while (!(await said()).includes("It is paid.")) await new Promise((resolve) => setTimeout(resolve, 10));
 });
 
+test("a question left blank beside answered ones stays blank", async () => {
+  const options = [{ label: "a" }, { label: "b" }];
+  const questions = [{ id: "region", header: "Region", question: "Which region?", options }, { id: "channel", header: "Channel", question: "Which channel?", options }];
+  const { runtime, seen } = runtimeOf([{ calls: [{ id: "c1", name: "ask_user_question", input: { questions } }] }, { text: "Set." }]);
+  const { outcome } = await collect(await runtime.run("t1", { text: "Set it up" }));
+  await collect(await runtime.run("t1", { replies: [{ type: "user.answer", ask_id: outcome.asks[0]!.ask_id, text: "EU", answers: { region: "EU" } }] }));
+  assert.deepEqual(JSON.parse(seen[1]!.results[0]!.text).answers.map((answer: any) => answer.questionId), ["region"]);
+});
+
 test("a message queued behind a run has a turn of its own, which is not the run's", async () => {
   const refund = refundTool();
   const { runtime } = runtimeOf([{ calls: [{ id: "c1", name: "issue_refund", input: { id: "4411" } }] }, { text: "Refunded." }, { text: "In May." }], billing([refund.tool]));

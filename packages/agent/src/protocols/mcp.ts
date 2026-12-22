@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 
 import { isValidToolName } from "../tool.ts";
 import type { ThreadRun, ThreadRunInput, ThreadRunOutcome } from "../thread-runtime.ts";
-import { CavemanError, type Ask, type AskReply } from "../types.ts";
+import { CavemanError, type Ask, type AskReply, type QuestionAsk } from "../types.ts";
 import { invalid, isRecord, jsonResponse, sse, type AgentProtocol, type ProtocolHost } from "./protocol.ts";
 import { approvalReply, askMessage, declined, lateReply, questionReply } from "./replies.ts";
 
@@ -163,6 +163,16 @@ export function mcp(options: McpServerOptions): AgentProtocol {
   };
 }
 
+/** The calling model's answer to a question. A mistake in it is one it can put right, so it is told, and the ask stays open. */
+function answerTo(ask: QuestionAsk, { text, answers }: Record<string, any>): AskReply {
+  if (answers === undefined) return questionReply(ask, text ?? "");
+  const ids = (ask.questions ?? []).map(({ id }) => id);
+  if (ids.length === 0) throw invalid(`Ask ${ask.ask_id} is one question: answer it with "text".`);
+  const given = isRecord(answers) ? Object.keys(answers) : [];
+  if (given.length === 0 || !given.every((id) => ids.includes(id))) throw invalid(`"answers" for ask ${ask.ask_id} takes answers by question id: ${ids.join(", ")}.`);
+  return questionReply(ask, { answers, ...(typeof text === "string" ? { text } : {}) });
+}
+
 function answersFor(asks: ReadonlyArray<Ask>, answers: ReadonlyArray<Record<string, any>>): ThreadRunInput {
   const open = new Map(asks.map((ask) => [ask.ask_id, ask]));
   return {
@@ -170,7 +180,7 @@ function answersFor(asks: ReadonlyArray<Ask>, answers: ReadonlyArray<Record<stri
       const ask = open.get(answer.ask_id);
       if (ask === undefined) return lateReply(String(answer.ask_id));
       if (ask.kind === "tool") return declined(ask, "This caller cannot run that tool.");
-      return ask.kind === "approval" ? approvalReply(ask, answer.approved === true, answer.text) : questionReply(ask, answer.answers === undefined ? (answer.text ?? "") : answer);
+      return ask.kind === "approval" ? approvalReply(ask, answer.approved === true, answer.text) : answerTo(ask, answer);
     }),
   };
 }

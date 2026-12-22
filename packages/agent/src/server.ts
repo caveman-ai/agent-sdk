@@ -533,6 +533,14 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
       if (!res.writableFinished) controller.abort();
     });
 
+    let asked: Request | undefined;
+    /** Answers with one of the server's own short replies. */
+    const answer = async (response: Response): Promise<void> => {
+      const said = asked === undefined ? response : readable(asked, response);
+      res.writeHead(said.status, Object.fromEntries(said.headers));
+      res.end(await said.text());
+    };
+
     void (async () => {
       try {
         const host = req.headers.host ?? "localhost";
@@ -548,12 +556,10 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
         }
         const method = req.method ?? "GET";
         // Authenticate BEFORE reading or buffering any request body bytes.
-        const asked = new Request(url, { method, headers });
+        asked = new Request(url, { method, headers });
         const screened = await screen(asked);
         if (screened instanceof Response) {
-          const answer = readable(asked, screened);
-          res.writeHead(answer.status, Object.fromEntries(answer.headers));
-          res.end(await answer.text());
+          await answer(screened);
           req.resume();
           return;
         }
@@ -566,9 +572,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
             const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
             totalBytes += buf.byteLength;
             if (totalBytes > maxBodyBytes) {
-              res.statusCode = 413;
-              res.setHeader("content-type", "application/json; charset=utf-8");
-              res.end(JSON.stringify({ error: { code: "payload_too_large", message: "Request body exceeds limit." } }));
+              await answer(errorResponse(new CavemanError("payload_too_large", "Request body exceeds limit.")));
               req.destroy();
               return;
             }
@@ -598,14 +602,9 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
           res.write(value);
         }
         res.end();
-      } catch {
-        if (!res.headersSent) {
-          res.statusCode = 500;
-          res.setHeader("content-type", "application/json; charset=utf-8");
-          res.end(JSON.stringify({ error: { code: "internal_error", message: "Internal server error." } }));
-        } else {
-          res.end();
-        }
+      } catch (failure) {
+        if (res.headersSent) res.end();
+        else await answer(errorResponse(failure));
       }
     })();
   };

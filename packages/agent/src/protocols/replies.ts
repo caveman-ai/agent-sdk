@@ -40,7 +40,7 @@ export function questionReply(ask: QuestionAsk, answer: unknown): AskReply {
       ? answer
       : isRecord(answer) && typeof answer.text === "string"
         ? answer.text
-        : Object.values(answers).flat().join(", ") || JSON.stringify(answer ?? "");
+        : Object.values(answers).flat().join(", ") || JSON.stringify(given ?? "");
   return { type: "user.answer", ask_id: ask.ask_id, text, answers };
 }
 

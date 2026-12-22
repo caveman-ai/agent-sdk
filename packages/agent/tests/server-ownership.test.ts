@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentServer, createThreadRuntime, JsonlThreadStore, type AgentServer, type AgentServerOptions, type ThreadStore } from "../src/index.ts";
 import { a2a, agUi, aiSdk, mcp } from "../src/protocols/index.ts";
-import { billing, refundTool, scriptedBackend } from "./support/scripted-agent.ts";
+import { billing, refundTool, scriptedBackend, serve } from "./support/scripted-agent.ts";
 
 const PEOPLE: Readonly<Record<string, string>> = { "Bearer ada-key": "ada", "Bearer bob-key": "bob" };
 
@@ -124,4 +124,26 @@ test("a page of an allowed origin may ask and read; any other may not", async ()
   assert.equal((await post("/mcp", "https://app.example", ping)).status, 200);
   assert.equal((await post("/mcp", "https://other.example", ping)).status, 403);
   assert.equal((await post("/mcp", "https://app.example", ping, "Bearer nobody")).status, 401);
+});
+
+test("over Node too, an allowed page can read why it was refused", async (t) => {
+  const { url } = await serve(t, scriptedBackend([]).backend, {
+    allowedOrigins: ["https://app.example"],
+    maxBodyBytes: 1024,
+    protocols: [aiSdk()],
+    authenticate: (request) => {
+      if (request.headers.get("authorization") === "broken") throw new Error("The user database is away.");
+      return request.headers.get("authorization") === null ? null : { owner: "ada" };
+    },
+  });
+  const status = async (authorization: string | undefined, text: string) => {
+    const response = await fetch(`${url}/ai-sdk`, { method: "POST", headers: { origin: "https://app.example", ...(authorization === undefined ? {} : { authorization }) }, body: JSON.stringify(chat("t", text)) });
+    assert.equal(response.headers.get("access-control-allow-origin"), "https://app.example", String(response.status));
+    const { error } = (await response.json()) as any;
+    assert.doesNotMatch(error.message, /database/);
+    return [response.status, error.code];
+  };
+  assert.deepEqual(await status("ada", "x".repeat(4096)), [413, "payload_too_large"]);
+  assert.deepEqual(await status(undefined, "Hi"), [401, "unauthorized"]);
+  assert.deepEqual(await status("broken", "Hi"), [500, "internal_error"]);
 });

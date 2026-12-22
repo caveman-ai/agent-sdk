@@ -1420,11 +1420,12 @@ export function createInProcessBackend(options: InProcessBackendOptions): Thread
             questions: structured,
             tool_use_id: call.id,
           });
-          return questions.map((q) => {
+          // Words alone are about everything asked; once answers name their questions, one with none was left blank.
+          if (Object.keys(res.answers).length === 0) return questions.map((q) => ({ questionId: q.id, freeText: res.text }));
+          return questions.flatMap((q) => {
             const val = res.answers[q.id];
-            if (Array.isArray(val)) return { questionId: q.id, selectedOptions: [...val] };
-            if (typeof val === "string") return { questionId: q.id, selectedOptions: [val], freeText: val };
-            return { questionId: q.id, freeText: res.text };
+            if (val === undefined) return [];
+            return [typeof val === "string" ? { questionId: q.id, selectedOptions: [val], freeText: val } : { questionId: q.id, selectedOptions: [...val] }];
           });
         },
         runSubagent: async (req) => {

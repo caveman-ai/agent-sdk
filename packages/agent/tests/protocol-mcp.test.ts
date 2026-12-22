@@ -48,7 +48,13 @@ test("questions asked together are answered one by one", async (t) => {
   const { client, seen } = await start(t, [{ calls: [{ id: "c1", name: "ask_user_question", input: { questions } }] }, { text: "Set." }]);
   const { structuredContent: asked } = await call(client, "billing", { message: "Set it up" });
   assert.deepEqual(asked.asks[0].questions.map((question: any) => question.id), ["region", "channels"]);
-  await call(client, "billing_answer", { thread_id: asked.thread_id, answers: [{ ask_id: asked.asks[0].ask_id, answers: { region: "EU", channels: ["beta", "stable"] } }] });
+  const answer = (answers: unknown) => call(client, "billing_answer", { thread_id: asked.thread_id, answers: [{ ask_id: asked.asks[0].ask_id, answers }] });
+  for (const mistaken of [{ zone: "EU" }, { region: "EU", zone: "EU" }, {}]) {
+    const refused = await answer(mistaken);
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /region, channels/, "says what would be right, and the question stays open");
+  }
+  await answer({ region: "EU", channels: ["beta", "stable"] });
   const told = seen[1]!.results[0]!.text;
   assert.match(told, /region[^]*EU[^]*channels[^]*beta[^]*stable/);
   assert.doesNotMatch(told, /EU, beta/);
