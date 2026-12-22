@@ -3,6 +3,8 @@
 // remote event stores; `EphemeralDeltaEvent` frames carry high-frequency live streaming chunks meant to be coalesced
 // on the live transport edge rather than stored per-token.
 
+import type { UiBlock } from "./ui.js";
+
 export type SessionStatus = "starting" | "running" | "requires_action" | "idle" | "terminated";
 export type StopReason = "end_turn" | "requires_action" | "budget_reached" | "error" | "interrupted";
 export type InteractionMode = "default" | "plan";
@@ -49,6 +51,7 @@ export type PlanProposedStatus = "pending" | "approved" | "revising" | "implemen
 export interface ProviderCapabilities {
   readonly streaming_deltas: boolean;
   readonly streaming_tool_output: boolean;
+  readonly streaming_ui_blocks?: boolean;
   readonly plan_mode: boolean;
   readonly structured_plans: boolean;
   readonly structured_questions: boolean;
@@ -161,8 +164,9 @@ export type SessionEvent =
   | Event<"session.status", { readonly status: SessionStatus; readonly stop_reason: StopReason | null; readonly model?: string }>
   /** `input_id`: one of the caller's own messages, by the id its host took it under. */
   | Event<"user.message", { readonly text: string; readonly origin: string; readonly input_id?: string }>
-  | Event<"agent.message", { readonly text: string; readonly turn_id?: string }>
-  | Event<"agent.thinking", { readonly text: string; readonly turn_id?: string }>
+  | Event<"agent.message", { readonly text: string; readonly turn_id?: string; readonly item_id?: string }>
+  | Event<"agent.thinking", { readonly text: string; readonly turn_id?: string; readonly item_id?: string }>
+  | Event<"agent.ui.block", UiBlock & { readonly turn_id?: string }>
   | Event<"agent.tool_use", { readonly id: string; readonly name: string; readonly input: unknown; readonly truncated?: boolean; readonly turn_id?: string }>
   | Event<"agent.tool_result", { readonly tool_use_id: string; readonly is_error: boolean; readonly output: unknown; readonly truncated?: boolean; readonly turn_id?: string }>
   | Event<"requires_action", Ask>
@@ -191,9 +195,11 @@ export type SessionEvent =
  * and deliberately excluded from durable append-only event journals so token/stdout streaming never explodes storage.
  */
 export type EphemeralDeltaEvent =
-  | Event<"agent.message.delta", { readonly delta: string; readonly turn_id?: string }>
-  | Event<"agent.thinking.delta", { readonly delta: string; readonly turn_id?: string }>
+  | Event<"agent.message.delta", { readonly delta: string; readonly turn_id?: string; readonly item_id?: string }>
+  | Event<"agent.thinking.delta", { readonly delta: string; readonly turn_id?: string; readonly item_id?: string }>
+  | Event<"agent.tool_use.delta", { readonly id: string; readonly name?: string; readonly delta: string; readonly turn_id?: string }>
   | Event<"agent.tool_output.delta", { readonly tool_use_id: string; readonly delta: string; readonly stream?: "stdout" | "stderr" | "combined" }>
+  | Event<"agent.ui.block.delta", UiBlock & { readonly turn_id?: string }>
   | Event<"plan.delta", { readonly plan_id: string; readonly delta: string }>;
 
 /** Union of durable session events and ephemeral live streaming deltas. */
@@ -203,7 +209,9 @@ export type LiveSessionEvent = SessionEvent | EphemeralDeltaEvent;
 export const EPHEMERAL_EVENT_TYPES: ReadonlySet<EphemeralDeltaEvent["type"]> = new Set([
   "agent.message.delta",
   "agent.thinking.delta",
+  "agent.tool_use.delta",
   "agent.tool_output.delta",
+  "agent.ui.block.delta",
   "plan.delta",
 ]);
 
