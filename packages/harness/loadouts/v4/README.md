@@ -1,6 +1,6 @@
 # Harness loadouts
 
-The candidate v4 loadouts, each kept only after its step passed a pre-registered gate (`iters/v4-plan.md`):
+The candidate v4 loadouts, each kept only after its step passed a pre-registered gate:
 
 - `v4-opus.json`: Claude Opus. The o16c behavior plus the 5-minute cache keep-alive (`wire.anthropic.keepalive_s`
   270), and the program tool when the run has MCP servers (`tools.program.exposure: "with_mcp"`, `mcp.exposure:
