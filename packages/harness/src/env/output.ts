@@ -7,6 +7,14 @@ import { StringDecoder } from "node:string_decoder";
 /** Unseen output a command may hold in memory; past it the oldest bytes are counted, not kept. */
 const CAPTURE_MAX_BYTES = 32 * 1024 * 1024;
 
+/** Output gathered over several views, held to the same limit: the newest. */
+export function newestText(text: string): string {
+  return text.length <= CAPTURE_MAX_BYTES ? text : text.slice(-CAPTURE_MAX_BYTES);
+}
+
+/** What stands where a dropped chunk was, so its bytes are free at once. */
+const DROPPED = Buffer.alloc(0);
+
 export class CommandOutput {
   readonly #max: number;
   readonly #live = new StringDecoder("utf8");
@@ -34,7 +42,7 @@ export class CommandOutput {
       this.#dropped = true;
       const oldest = this.#chunks[this.#first]!;
       const over = Math.min(this.#held - this.#max, oldest.length);
-      if (over === oldest.length) this.#first++;
+      if (over === oldest.length) this.#chunks[this.#first++] = DROPPED;
       else this.#chunks[this.#first] = oldest.subarray(over);
       this.#held -= over;
     }

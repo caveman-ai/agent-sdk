@@ -492,7 +492,8 @@ export class LocalEnv implements ExecEnv {
       const finish = (code: number | null) => {
         if (proc.finished) return;
         proc.finished = true;
-        this.setBackground(proc, false);
+        // A server it left behind goes on under the same entry, until a probe finds the group empty.
+        if (this.groups.get(child.pid ?? -1)?.orphaned !== true) this.setBackground(proc, false);
         proc.watch?.close();
         if (proc.watchStopped && !proc.timedOut && !proc.killed) {
           proc.output.note(watchStopNote(Math.round(this.settings.watchStopMs! / 1000)));

@@ -12,6 +12,7 @@ import { DEFAULT_PROGRAM_LIMITS, programTool, type ProgramAsk, type ProgramExtra
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { Type, type TSchema } from "typebox";
+import { newestText } from "../env/output.ts";
 import type { ExecEnv, ExecResult } from "../env/types.ts";
 import type { Loadout, ToolConfig } from "../loadout.ts";
 import { LoadoutError } from "../loadout.ts";
@@ -152,7 +153,7 @@ function sharedState(context: ToolBuildContext): Shared {
       }
     },
     async commandText(run, key, waitedS, command) {
-      const full = (shared.seen.get(key) ?? "") + run.output;
+      const full = newestText((shared.seen.get(key) ?? "") + run.output);
       if (run.running) shared.seen.set(key, full);
       else shared.seen.delete(key);
       let spillPath: string | undefined;

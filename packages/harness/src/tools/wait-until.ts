@@ -12,6 +12,7 @@
  * A regex is tested once per complete line (its first 4096 characters) and on
  * the growing last line, so the scan is linear in the output.
  */
+import { newestText } from "../env/output.ts";
 import type { ExecEnv, ExecResult } from "../env/types.ts";
 
 export const UNTIL_MAX_MS = 300_000;
@@ -95,8 +96,9 @@ export function processTarget(env: ExecEnv, handle: string): WaitTarget & { outp
     last: undefined as ExecResult | undefined,
     async step(ms: number, signal?: AbortSignal) {
       const run = await env.wait(handle, ms, signal);
-      target.output += run.output;
-      target.truncated ||= run.truncated;
+      const all = target.output + run.output;
+      target.output = newestText(all);
+      target.truncated ||= run.truncated || target.output.length < all.length;
       target.last = run;
       return { text: run.output, ended: !run.running };
     },
@@ -111,7 +113,7 @@ export async function waitUntil(env: ExecEnv, until: Until, maxMs: number, targe
   const matcher = until.kind === "regex" ? new LineMatcher(until.re) : undefined;
   const probed = until.kind === "port" || until.kind === "file" ? until : undefined;
   if (target === undefined && probed === undefined) throw new Error("wait: a handle is needed unless until is port:<n> or file:<path>");
-  let probe = probed === undefined ? undefined : await env.exec(probeCommand(probed), { background: true, timeoutMs: maxMs + 5_000 });
+  let probe = probed === undefined ? undefined : await env.exec(probeCommand(probed), { background: true, internal: true, timeoutMs: maxMs + 5_000 });
   const done = (met: boolean, ended: boolean): UntilOutcome => ({ met, ended, elapsedMs: elapsed() });
   try {
     for (;;) {

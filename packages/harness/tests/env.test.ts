@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { LocalEnv } from "../src/env/local.ts";
 import { CommandOutput } from "../src/env/output.ts";
+import type { ExecResult } from "../src/env/types.ts";
+import { processTarget } from "../src/tools/wait-until.ts";
 import { loadEnvVars, parseEnvVars } from "../src/env/vars.ts";
 import { execEnvConformance } from "./env-conformance.ts";
 import { toolSuite } from "./tool-suite.ts";
@@ -38,6 +40,19 @@ test("a command's unseen output: the newest bytes up to the limit, whole charact
   for (let i = 0; i < 200_000; i++) many.push(Buffer.from([97 + (i % 26)]));
   assert.equal(many.totalBytes, 200_022 - 22);
   assert.equal(many.take(true).output.length, 1000);
+});
+
+test("a wait that gathers output over many polls holds the newest 32 MiB", async () => {
+  const chunk = "x".repeat(20 * 1024 * 1024);
+  let polls = 0;
+  const result = (): ExecResult => ({ exitCode: null, output: `${++polls}${chunk}`, truncated: false, durationMs: 1, totalBytes: 1, running: true, handle: "p1" });
+  const target = processTarget({ wait: async () => result() } as unknown as LocalEnv, "p1");
+  await target.step(1);
+  assert.equal(target.truncated, false);
+  await target.step(1);
+  assert.equal(target.output.length, 32 * 1024 * 1024);
+  assert.equal(target.truncated, true);
+  assert.ok(target.output.endsWith(chunk));
 });
 
 test("env vars: image_env.py JSON or KEY=VALUE lines; --env-json wins; bad input fails", () => {

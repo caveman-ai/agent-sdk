@@ -133,6 +133,12 @@ test("onBackground names what is still at work: a yielded command, a server left
     assert.deepEqual(seen.splice(0), [["p3 sleep 2.5 & echo up"]]);
     assert.ok(await until(() => seen.length === 1, 5_000), "and once it is gone");
     assert.deepEqual(seen.splice(0), [[]]);
+    // A command left at its yield whose shell then ends with a server behind it: one entry, no gap.
+    const starting = await env.exec("sleep 0.3; sleep 2.5 & echo up", { yieldMs: 20 });
+    assert.equal((await env.wait(starting.handle!, 5_000)).running, false);
+    assert.deepEqual(seen.splice(0), [["p4 sleep 0.3; sleep 2.5 & echo up"]]);
+    assert.ok(await until(() => seen.length === 1, 5_000));
+    assert.deepEqual(seen.splice(0), [[]]);
     await env.exec("sleep 30", { background: true });
     seen.length = 0;
   } finally {
