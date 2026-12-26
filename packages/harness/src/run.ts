@@ -28,7 +28,8 @@ import { placeboFor } from "./prompts.ts";
 import { requirementsBlock } from "./requirements.ts";
 import { FinishSnapshot, type SnapshotMode } from "./snapshot.ts";
 import { compactTools } from "./tools/compact.ts";
-import { ASK_SYSTEM, type ProgramAsk } from "./tools/program.ts";
+import { ASK_SYSTEM, type ProgramAsk, type ProgramExtras } from "./tools/program.ts";
+import { estimateTokens } from "./tools/tokens.ts";
 import { execSurface } from "./tools/exec/surface.ts";
 import { Recorder, type RunResult } from "./trace.ts";
 import { Transcript } from "./transcript.ts";
@@ -169,21 +170,96 @@ export function clauseCallOf(
   return sideClient(loadout, resolveSideModel(spec, modelOptions, resolved, steps, "clause_steps"), effort);
 }
 
+const ZERO_COST_PROBE = (input: number, output: number, cacheWrite = 0): Usage => ({
+  input, output, cacheRead: 0, cacheWrite, totalTokens: input + output + cacheWrite,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+});
+
 /**
  * The program tool's ask() (tools.program.limits.ask): one completion on the run's own client, model and effort (the
  * validator's client: metered where the run's requests are), with ASK_SYSTEM and the prompt only; its usage joins the
- * run's totals and budgets as the side request "program_ask". A faux run's script supplies its `ask_steps`.
+ * run's totals and budgets as the side request "program_ask". Supports per-call `model` overrides and `maxCostUsd`
+ * pre-dispatch caps. A faux run's script supplies its `ask_steps`.
  */
 function programAskOf(loadout: Loadout, options: RunOptions, resolved: ReturnType<typeof resolveModel>, thinking: ThinkingLevel, recorder: Recorder): ProgramAsk | undefined {
   if (loadout.tools.program?.limits.ask !== true) return undefined;
   const effort = thinking === "off" ? undefined : options.effort;
-  const call = sideClient(loadout, resolveSideModel(options.model, options.modelOptions ?? {}, resolved, options.askFauxSteps, "ask_steps"), effort);
-  return async (prompt, { json, maxTokens, signal }) => {
+  const defaultSide = resolveSideModel(options.model, options.modelOptions ?? {}, resolved, options.askFauxSteps, "ask_steps");
+  const defaultTarget = { side: defaultSide, call: sideClient(loadout, defaultSide, effort), thinking };
+  const overrides = new Map<string, { side: ResolvedModel; call: SideCall; thinking: ThinkingLevel }>();
+  const resolveAskTarget = (requestedModel: string | undefined) => {
+    if (
+      requestedModel === undefined ||
+      requestedModel === options.model ||
+      requestedModel === `${defaultSide.model.provider}/${defaultSide.model.id}` ||
+      requestedModel === defaultSide.model.id
+    ) {
+      return defaultTarget;
+    }
+    const cached = overrides.get(requestedModel);
+    if (cached !== undefined) return cached;
+    const slash = requestedModel.indexOf("/");
+    const requestedProvider = slash > 0 ? requestedModel.slice(0, slash) : "";
+    const modelOpts = options.modelOptions ?? {};
+    // The run's key goes to the run's provider only; another provider reads its own key from its environment variable.
+    const sameProvider = requestedProvider === resolved.model.provider;
+    const safeOpts: ModelOptions = {
+      ...(modelOpts.openaiBaseUrl === undefined ? {} : { openaiBaseUrl: modelOpts.openaiBaseUrl }),
+      ...(modelOpts.anthropicBaseUrl === undefined ? {} : { anthropicBaseUrl: modelOpts.anthropicBaseUrl }),
+      ...(sameProvider ? {
+        ...(modelOpts.apiKey === undefined ? {} : { apiKey: modelOpts.apiKey }),
+        ...(modelOpts.apiKeyEnv === undefined ? {} : { apiKeyEnv: modelOpts.apiKeyEnv }),
+      } : {}),
+      ...(modelOpts.fauxScript === undefined ? {} : { fauxScript: modelOpts.fauxScript }),
+    };
+    const side = requestedProvider === "faux"
+      ? resolveModel(requestedModel, safeOpts, options.askFauxSteps)
+      : resolveModel(requestedModel, safeOpts);
+    const targetThinking = thinking === "off" ? "off" : thinkingLevelFor(side.model, options.effort);
+    const targetEffort = targetThinking === "off" ? undefined : options.effort;
+    const entry = { side, call: sideClient(loadout, side, targetEffort), thinking: targetThinking };
+    overrides.set(requestedModel, entry);
+    return entry;
+  };
+  return async (prompt, { json, maxTokens, signal, model: requestedModel, maxCostUsd }) => {
+    const target = resolveAskTarget(requestedModel);
+    const systemPrompt = ASK_SYSTEM(json);
+    let effectiveMaxTokens = maxTokens;
+    if (maxCostUsd !== undefined) {
+      if (costOf(target.side.model, ZERO_USAGE, loadout.prices) === undefined) {
+        throw new Error(`ask: maxCostUsd requires a known price for ${target.side.model.provider}/${target.side.model.id}`);
+      }
+      const estInputTokens = estimateTokens(`${systemPrompt}\n${prompt}`, "dense");
+      const plainInputCost = costOf(target.side.model, ZERO_COST_PROBE(estInputTokens, 0), loadout.prices) ?? 0;
+      const cacheWriteCost = loadout.wire.cache_retention === "none"
+        ? 0
+        : (costOf(target.side.model, ZERO_COST_PROBE(0, 0, estInputTokens), loadout.prices) ?? 0);
+      const estInputCost = Math.max(plainInputCost, cacheWriteCost);
+      if (estInputCost > maxCostUsd) {
+        throw new Error(`ask: estimated input cost ($${estInputCost.toFixed(6)}) exceeds maxCostUsd ($${maxCostUsd.toFixed(6)})`);
+      }
+      const outputCostPerMillion = costOf(target.side.model, ZERO_COST_PROBE(0, 1_000_000), loadout.prices) ?? 0;
+      if (outputCostPerMillion > 0) {
+        const budgetTokens = Math.floor(((maxCostUsd - estInputCost) / outputCostPerMillion) * 1_000_000);
+        if (budgetTokens < 1) {
+          throw new Error(`ask: maxCostUsd ($${maxCostUsd.toFixed(6)}) leaves no output token allowance after input ($${estInputCost.toFixed(6)})`);
+        }
+        effectiveMaxTokens = Math.min(maxTokens, budgetTokens);
+      }
+    }
     const started = performance.now();
-    const reply = await call({ systemPrompt: ASK_SYSTEM(json), messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] },
-      { ...(thinking === "off" ? {} : { reasoning: thinking }), maxTokens, signal });
-    recorder.sideRequest("program_ask", reply, performance.now() - started);
+    const reply = await target.call(
+      { systemPrompt, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] },
+      { ...(target.thinking === "off" ? {} : { reasoning: target.thinking }), maxTokens: effectiveMaxTokens, signal },
+    );
+    recorder.sideRequest("program_ask", reply, performance.now() - started, target.side.model);
     if (reply.stopReason === "error" || reply.stopReason === "aborted") throw new Error(`ask: ${reply.errorMessage ?? reply.stopReason}`);
+    if (maxCostUsd !== undefined) {
+      const actualCost = costOf(target.side.model, reply.usage, loadout.prices);
+      if (actualCost !== undefined && actualCost > maxCostUsd) {
+        throw new Error(`ask: actual cost ($${actualCost.toFixed(6)}) exceeded maxCostUsd ($${maxCostUsd.toFixed(6)})`);
+      }
+    }
     return reply.content.map((part) => (part.type === "text" ? part.text : "")).join("");
   };
 }
@@ -204,7 +280,7 @@ function sideClient(loadout: Loadout, side: ResolvedModel, effort: Effort | unde
  * program tool (compact) or the exec cells (exec, as Codex's deferred `mcp__` nested tools) when it is "program" or "both".
  */
 export function buildTools(
-  loadout: Loadout, env: ExecEnv, images: boolean, mcp: readonly McpToolHandle[] = [], scripts?: ScriptStore, ask?: ProgramAsk, nested?: NestedHooks,
+  loadout: Loadout, env: ExecEnv, images: boolean, mcp: readonly McpToolHandle[] = [], scripts?: ScriptStore, ask?: ProgramAsk, nested?: NestedHooks, extras?: ProgramExtras,
 ): { tools: AgentTool<any>[]; dispose(): Promise<void> } {
   const exposure = loadout.mcp?.exposure ?? "direct";
   const inProgram = exposure === "program" || exposure === "both" ? mcp : [];
@@ -212,9 +288,26 @@ export function buildTools(
   if (exposure !== "direct" && mcp.length > 0 && loadout.surface === "compact" && (loadout.tools.program === undefined || loadout.tools.program.exposure === "off")) {
     throw new Error(`mcp.exposure "${exposure}" needs the program tool on surface compact (tools.program)`);
   }
+  const hasProgramExtras =
+    Object.keys(extras?.hands ?? {}).length > 0 ||
+    extras?.subagent !== undefined ||
+    extras?.enableAsk === true;
+  if (hasProgramExtras && (loadout.surface !== "compact" || loadout.tools.program === undefined || loadout.tools.program.exposure === "off")) {
+    throw new Error(
+      `program extensions (hands, programAsk, subagent) require a compact loadout with the program tool (loadout "${loadout.name}" uses surface "${loadout.surface}")`,
+    );
+  }
   if (loadout.surface === "compact") {
     return {
-      tools: [...compactTools({ env, loadout, images, mcp: inProgram, ...(scripts === undefined ? {} : { scripts }), ...(ask === undefined ? {} : { ask }), ...(nested === undefined ? {} : { nested }) }), ...direct],
+      tools: [...compactTools({
+        env, loadout, images, mcp: inProgram,
+        ...(scripts === undefined ? {} : { scripts }),
+        ...(ask === undefined ? {} : { ask }),
+        ...(nested === undefined ? {} : { nested }),
+        ...(extras?.hands === undefined ? {} : { hands: extras.hands }),
+        ...(extras?.subagent === undefined ? {} : { subagent: extras.subagent }),
+        ...(extras?.enableAsk === true ? { enableAsk: true } : {}),
+      }), ...direct],
       dispose: async () => {},
     };
   }

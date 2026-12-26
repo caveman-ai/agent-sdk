@@ -8,7 +8,7 @@
 import type { McpToolHandle } from "../mcp.ts";
 import type { ScriptStore } from "../scripts.ts";
 import type { NestedHooks } from "./hooks.ts";
-import { DEFAULT_PROGRAM_LIMITS, programTool, type ProgramAsk } from "./program.ts";
+import { DEFAULT_PROGRAM_LIMITS, programTool, type ProgramAsk, type ProgramExtras, type ProgramSubagent } from "./program.ts";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { Type, type TSchema } from "typebox";
@@ -107,6 +107,12 @@ export interface ToolBuildContext {
   scripts?: ScriptStore;
   /** The program tool's ask() side call (limits.ask). */
   ask?: ProgramAsk;
+  /** Optional named execution hands exposed as `hands.<name>` inside `program`. */
+  hands?: Readonly<Record<string, ExecEnv>>;
+  /** Optional child subagent spawner exposed as `subagent(...)` inside `program`. */
+  subagent?: ProgramSubagent;
+  /** Explicitly enables `ask(...)` inside `program` when `ask` is supplied. */
+  enableAsk?: boolean;
   /** A host's hooks on the calls programs and exec cells make (the library session); none in the CLI. */
   nested?: NestedHooks;
 }
@@ -500,9 +506,16 @@ const writeTool: Builder = (config, { env }) => {
 };
 
 /** The program tool (src/tools/program.ts): a JavaScript program calling the sandbox and the run's MCP tools as functions. */
-const programToolBuilder: Builder = (config, { env, mcp, scripts, ask, nested }) => {
+const programToolBuilder: Builder = (config, { env, mcp, scripts, ask, nested, hands, subagent, enableAsk }) => {
   const limits = limitsOf("program", config, { ...DEFAULT_PROGRAM_LIMITS });
-  return programTool(env, mcp ?? [], limits, config.description, scripts, ask, nested);
+  const extras: ProgramExtras | undefined = hands === undefined && subagent === undefined && enableAsk !== true
+    ? undefined
+    : {
+      ...(hands === undefined ? {} : { hands }),
+      ...(subagent === undefined ? {} : { subagent }),
+      ...(enableAsk === true ? { enableAsk: true } : {}),
+    };
+  return programTool(env, mcp ?? [], limits, config.description, scripts, ask, nested, extras);
 };
 
 export const COMPACT_BUILDERS: Readonly<Record<string, Builder>> = Object.freeze({
@@ -511,16 +524,19 @@ export const COMPACT_BUILDERS: Readonly<Record<string, Builder>> = Object.freeze
 
 /**
  * The loadout's eager tools in a fixed order (name order), so the tool block is byte-stable; a "with_mcp" tool joins
- * only when the run has MCP tools (then the tool set is still fixed for the whole run).
+ * only when the run has MCP tools or program extensions (`hands`, `subagent`, `enableAsk`), so the tool set is still
+ * fixed for the whole run.
  */
 export function compactTools(context: ToolBuildContext): AnyTool[] {
   const shared = sharedState(context);
+  const hasProgramExt = Object.keys(context.hands ?? {}).length > 0 || context.subagent !== undefined || context.enableAsk === true;
   const tools: AnyTool[] = [];
   for (const [name, config] of Object.entries(context.loadout.tools).sort(([a], [b]) => (a < b ? -1 : 1))) {
     const build = COMPACT_BUILDERS[name];
     if (build === undefined) throw new LoadoutError(`surface compact has no tool "${name}"`);
     const tool = build(config, context, shared);
-    if (config.exposure === "eager" || (config.exposure === "with_mcp" && (context.mcp?.length ?? 0) > 0)) tools.push(tool);
+    const active = config.exposure === "eager" || (config.exposure === "with_mcp" && ((context.mcp?.length ?? 0) > 0 || (name === "program" && hasProgramExt)));
+    if (active) tools.push(tool);
   }
   return tools;
 }
