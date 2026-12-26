@@ -188,7 +188,7 @@ test("RLM Code Mode maps ask() and subagent() in parallel and returns only reduc
 });
 
 test("compaction with estimator='dense' and keepRecentTurns preserves the tail turn verbatim after summary", async () => {
-  const denseSample = "id_9918273645={a:123456,b:789012,c:345678}\n".repeat(40);
+  const denseSample = "id_9918273645={a:123456,b:789012,c:345678}\n".repeat(80);
   const denseCount = estimateTokens(denseSample, "dense");
   const bytes4Count = estimateTokens(denseSample, "bytes4");
   assert.ok(
@@ -217,9 +217,9 @@ test("compaction with estimator='dense' and keepRecentTurns preserves the tail t
       return fauxStep({ text: "answer-3" });
     },
   ]);
-  // Use app-general (small prefix): turn 1 (~200 dense tokens) stays under 350,
-  // turn 1 + turn 2 (~420 tokens) crosses 350 in-loop, and summary + preserved turn 2 (~240 tokens) stays under 350.
-  const tightModel = { ...resolved.model, contextWindow: 1000, maxTokens: 100 };
+  // The room is 1,500 tokens: turn 1 stays under it, turn 1 + turn 2 crosses it in-loop, and the summary, the env block
+  // and turn 2 fit in half of it.
+  const tightModel = { ...resolved.model, contextWindow: 3200, maxTokens: 100 };
   const s = new HarnessSession({
     model: tightModel,
     stream: (model, context, streamOptions) =>
@@ -228,7 +228,7 @@ test("compaction with estimator='dense' and keepRecentTurns preserves the tail t
     loadout: appLoadouts().general,
     env: new LocalEnv({ cwd: makeTempDir("harness-compact-tail-") }),
     compaction: {
-      triggerShare: 0.45, // limit = 450, reserve = 100 -> triggers when size >= 350
+      triggerShare: 0.5, // limit = 1600, reserve = 100 -> triggers when size >= 1500
       keepRecentTurns: 1,
       estimator: "dense",
     },
@@ -240,9 +240,9 @@ test("compaction with estimator='dense' and keepRecentTurns preserves the tail t
       .map((m) => (typeof m.content === "string" ? m.content : m.content.map((p) => (p.type === "text" ? p.text : "")).join("")));
 
   try {
-    await s.runTurn(`turn-1-early ${denseSample.slice(0, 400)}`, { onEvent: (ev) => events.push(ev) });
+    await s.runTurn(`turn-1-early ${denseSample.slice(0, 2600)}`, { onEvent: (ev) => events.push(ev) });
     assert.equal(events.some((ev) => ev.type === "compacted"), false, "turn 1 alone stays below threshold");
-    const turn2 = await s.runTurn(`turn-2-keep-me ${denseSample.slice(0, 400)}`, { onEvent: (ev) => events.push(ev) });
+    const turn2 = await s.runTurn(`turn-2-keep-me ${denseSample.slice(0, 600)}`, { onEvent: (ev) => events.push(ev) });
     assert.equal(turn2.status, "finished", JSON.stringify(turn2));
     assert.equal(turn2.finalText, "answer-2");
     const turn3 = await s.runTurn("turn-3-now", { onEvent: (ev) => events.push(ev) });
@@ -497,7 +497,7 @@ test("compaction shrinks oversized active turns instead of leaving oversized too
 });
 
 test("subsequent compaction after an earlier summary still preserves the latest turn when user turns <= keepRecentTurns", async () => {
-  const chunk = "id_9918273645={a:123456,b:789012,c:345678}\n".repeat(9); // ~210 dense tokens
+  const chunk = (chars: number) => "id_9918273645={a:123456,b:789012,c:345678}\n".repeat(50).slice(0, chars); // ~1.9 characters a token
   const seenAfterCompactions: TranscriptContext[] = [];
   const events: SessionEvent[] = [];
   const resolved = resolveModel("faux/repeat-compact", {}, [
@@ -508,7 +508,7 @@ test("subsequent compaction after an earlier summary still preserves the latest 
     // Compaction #1 in Turn 3: summarizes Turn 1 + Turn 2, preserves Turn 3
     () => fauxStep({ text: "SUMMARY_1" }),
     // Turn 3 reply
-    () => fauxStep({ text: "ans-3" }),
+    () => fauxStep({ text: `ans-3 ${chunk(2200)}` }),
     // Compaction #2 in Turn 4 when non-summary user turns (2) <= keepRecentTurns (2):
     // must fold [SUMMARY_1, turn-3] into SUMMARY_2 while preserving turn-4 verbatim!
     () => fauxStep({ text: "SUMMARY_2" }),
@@ -519,16 +519,16 @@ test("subsequent compaction after an earlier summary still preserves the latest 
     },
   ]);
 
-  const tightModel = { ...resolved.model, contextWindow: 1200, maxTokens: 100 };
+  const tightModel = { ...resolved.model, contextWindow: 2200, maxTokens: 100 };
   const s = new HarnessSession({
     model: tightModel,
     stream: (model, context, streamOptions) =>
       resolved.models.streamSimple(model, context, { ...streamOptions, apiKey: "faux" }),
     effort: "high",
-    loadout: appLoadouts().general,
+    loadout: { ...appLoadouts().general, context: { env: "off" } }, // the limit is a few hundred tokens: no env block in it
     env: new LocalEnv({ cwd: makeTempDir("harness-compact-repeat-") }),
     compaction: {
-      triggerShare: 0.5, // limit = 600, reserve = 100 -> target = 500
+      triggerShare: 0.5, // limit = 1100, reserve = 100 -> room 1000, of which a kept tail fills at most half
       keepRecentTurns: 2,
       estimator: "dense",
     },
@@ -540,10 +540,10 @@ test("subsequent compaction after an earlier summary still preserves the latest 
       .map((m) => (typeof m.content === "string" ? m.content : m.content.map((p) => (p.type === "text" ? p.text : "")).join("")));
 
   try {
-    await s.runTurn(`turn-1 ${chunk}`, { onEvent: (ev) => events.push(ev) });
-    await s.runTurn(`turn-2 ${chunk}`, { onEvent: (ev) => events.push(ev) });
-    await s.runTurn(`turn-3 ${chunk}`, { onEvent: (ev) => events.push(ev) });
-    const t4 = await s.runTurn(`turn-4-keep ${chunk} ${chunk.slice(0, 140)}`, { onEvent: (ev) => events.push(ev) });
+    await s.runTurn(`turn-1 ${chunk(900)}`, { onEvent: (ev) => events.push(ev) });
+    await s.runTurn(`turn-2 ${chunk(900)}`, { onEvent: (ev) => events.push(ev) });
+    await s.runTurn(`turn-3 ${chunk(620)}`, { onEvent: (ev) => events.push(ev) });
+    const t4 = await s.runTurn(`turn-4-keep ${chunk(450)}`, { onEvent: (ev) => events.push(ev) });
     assert.equal(t4.status, "finished", JSON.stringify(t4));
     assert.equal(t4.finalText, "ans-4");
     assert.equal(events.filter((ev) => ev.type === "compacted").length, 2, "compaction ran twice");

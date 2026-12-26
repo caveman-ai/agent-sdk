@@ -112,13 +112,26 @@ export interface TurnOptions {
   budgets?: Budgets;
 }
 
+export interface CompactOptions {
+  signal?: AbortSignal;
+  onEvent?: (event: SessionEvent) => void;
+  /** What the person asked the summary to keep or focus on, in their words. */
+  instructions?: string;
+}
+
 export interface CompactionOptions {
   /** Share of the context window past which compaction runs (default 0.8; 0 turns compaction off). */
   triggerShare?: number;
   /** Hard token ceiling for auto-compaction (overrides `compactMaxTokens`). */
   maxTokens?: number;
-  /** Number of most-recent user turns kept verbatim after the compaction summary (default 0). */
+  /**
+   * Number of most-recent user turns kept verbatim after the compaction summary (default 0), as far as they fit: what is
+   * kept never fills more than half of the room under the line, so the next compaction is not right behind this one. A
+   * turn too long for that is cut at its latest steps that fit.
+   */
   keepRecentTurns?: number;
+  /** At most this many tokens of those turns. */
+  keepRecentTokens?: number;
   /** Token estimator for unmeasured messages since the last assistant usage ("bytes4" | "dense", default "bytes4"). */
   estimator?: TokenEstimate;
 }
@@ -145,6 +158,12 @@ export interface HarnessSessionOptions {
   instructions?: string;
   /** Additional developer-level instructions appended after `instructions` in the fixed session prefix. */
   developerInstructions?: string;
+  /**
+   * The conversation's own id, sent as the provider's session id and prompt cache key (OpenAI routes requests with one
+   * key to the same cache). A host that restores a conversation passes the same id, so the new session goes on reading
+   * the cache the last one wrote. At most 64 characters (OpenAI's limit for the key). Default: a random id per session.
+   */
+  sessionId?: string;
   /** First-class planning, structured user-question, and subagent delegation hooks exposed as tools on the session. */
   planning?: PlanningHooks;
   /** A restored conversation (as `messages` gave it), without the system message. */
@@ -166,15 +185,33 @@ export interface HarnessSessionOptions {
   compaction?: CompactionOptions;
 }
 
+/** OpenAI's limit for prompt_cache_key, which the session id becomes. */
+const MAX_SESSION_ID = 64;
+
 const ZERO: TurnUsage = { requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, costUsd: 0 };
 const COST_PROBE_USAGE: Usage = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 
+/** A summary's output cap, its reasoning included. */
+const SUMMARY_MAX_TOKENS = 32_000;
+
+const SUMMARY_REASON = {
+  full: "Your context is nearly full, so this conversation is about to be replaced by a summary that you write now.",
+  asked: "The user asked to compact this conversation: it is about to be replaced by a summary that you write now.",
+} as const;
+
 const SUMMARY_INSTRUCTION = [
-  "Your context is nearly full, so this conversation is about to be replaced by a summary that you write now.",
   "Write everything you need to continue the work without it: the user's requests and constraints (in their words where it matters),",
   "what has been done (files changed, commands run and what they showed), decisions and why, what is still open, and the next steps.",
   "Keep exact paths, names, numbers and error messages. Reply with the summary only, no tool calls.",
 ].join(" ");
+
+/** Why a conversation is compacted: it reached the line (the work goes on), or the person asked (their message is next). */
+type CompactionCause = { kind: "full" } | { kind: "asked"; instructions?: string };
+
+const summaryRequest = (cause: CompactionCause): string => {
+  const focus = cause.kind === "asked" ? cause.instructions?.trim() : undefined;
+  return [SUMMARY_REASON[cause.kind], SUMMARY_INSTRUCTION, ...(focus ? [`The user asks of the summary: ${focus}`] : [])].join(" ");
+};
 
 const SUMMARY_PREFIX = "[harness] The conversation before this point was compacted. Summary:";
 
@@ -236,11 +273,21 @@ const tokensOf = (usage: { input: number; cacheRead: number; cacheWrite: number;
 function estimateMessageTokens(messages: readonly AgentMessage[], mode: TokenEstimate = "bytes4"): number {
   let total = 0;
   for (const message of messages) {
-    const serialized = JSON.stringify((message as { content?: unknown }).content ?? "");
+    const serialized = JSON.stringify((message as { content?: unknown }).content ?? "", (_key, value: unknown) => {
+      if (!isImagePart(value)) return value;
+      total += IMAGE_TOKENS;
+      return "";
+    });
     total += mode === "dense" ? estimateTextTokens(serialized, "dense") : Math.ceil(serialized.length / 4);
   }
   return total;
 }
+
+/** What an image costs a request, about: providers price it by its dimensions, never by the size of its file. */
+const IMAGE_TOKENS = 1_600;
+
+const isImagePart = (value: unknown): boolean =>
+  typeof value === "object" && value !== null && (value as { type?: unknown }).type === "image" && typeof (value as { data?: unknown }).data === "string";
 
 function isSummaryMessage(message: AgentMessage): boolean {
   if (message.role !== "user") return false;
@@ -291,6 +338,12 @@ function compactionSplitCandidates(messages: readonly AgentMessage[], keepRecent
   return candidates;
 }
 
+/** What a summary's request takes from the turn's: the same prefix, reasoning and wire rewrites. */
+type SummaryConfig = Pick<AgentLoopConfig, "model" | "convertToLlm" | "reasoning" | "cacheRetention" | "maxRetries" | "onPayload">;
+
+const toLlm: AgentLoopConfig["convertToLlm"] = (messages) => messages.filter((message) =>
+  message.role === "system" || message.role === "user" || message.role === "assistant" || message.role === "toolResult");
+
 export class HarnessSession {
   readonly env: ExecEnv;
   #model: Model<Api>;
@@ -303,8 +356,10 @@ export class HarnessSession {
   #history: AgentMessage[];
   #turns = 0;
   #running = false;
+  /** The messages the running loop has ended so far, not yet in the history. */
+  #adding: AgentMessage[] | undefined;
   #closed = false;
-  readonly #sessionId = randomUUID();
+  readonly #sessionId: string;
   readonly #keepalive: CacheKeepAlive | undefined;
   /** Where keep-alive pings are billed: the running turn's recorder, else the next turn. */
   #pingSink: ((usage: KeepAliveUsage | undefined, latencyMs: number, error: string | undefined) => void) | undefined;
@@ -316,14 +371,19 @@ export class HarnessSession {
   readonly #gateBeforeCall: ((call: CallInfo, signal: AbortSignal | undefined) => Promise<string | undefined>) | undefined;
 
   constructor(options: HarnessSessionOptions) {
+    if (options.sessionId !== undefined && (options.sessionId.trim() === "" || options.sessionId.length > MAX_SESSION_ID)) {
+      throw new Error(`sessionId: 1 to ${MAX_SESSION_ID} characters`);
+    }
     this.#options = options;
+    this.#sessionId = options.sessionId ?? randomUUID();
     this.env = options.env;
     this.#model = options.model;
     this.#loadout = options.loadout;
     this.#effort = options.effort;
     this.#gateBeforeCall = options.gate === undefined
       ? undefined
-      : createGateHook({ ...options.gate, sessionId: options.gate.sessionId ?? this.#sessionId }, (ev) => this.#emit?.(ev));
+      // Not the host's session id: a gate's id is made from it, and a restored conversation must ask again.
+      : createGateHook({ ...options.gate, sessionId: options.gate.sessionId ?? randomUUID() }, (ev) => this.#emit?.(ev));
     const shell = shellSettingsOf(options.loadout);
     if (Object.keys(shell).length > 0) {
       if (options.env.configureShell === undefined) throw new Error(`env ${options.env.id}: this env does not apply the loadout's shell flags`);
@@ -406,9 +466,13 @@ export class HarnessSession {
     return this.#loadout;
   }
 
-  /** The conversation so far, without the system message: what a host saves. */
+  /**
+   * The conversation so far, without the system message: what a host saves. While a turn runs it holds every message that
+   * has ended (the person's, the model's calls, their results), so a host that saves it as the turn goes can restore a
+   * turn its process did not finish.
+   */
   get messages(): AgentMessage[] {
-    return [...this.#history];
+    return this.#adding === undefined ? [...this.#history] : this.#merged(this.#adding);
   }
 
   /** The declared tools' names (the surface's, then the host's). */
@@ -436,10 +500,13 @@ export class HarnessSession {
     };
   }
 
-  /** One user turn: the loop until the model's final answer (or a stop), on the conversation so far. */
-  async runTurn(content: string | (TextContent | ImageContent)[], options: TurnOptions = {}): Promise<TurnOutcome> {
-    if (this.#closed) throw new Error("runTurn: the session is closed");
-    if (this.#running) throw new Error("runTurn: a turn is already running");
+  /**
+   * What a turn and a compaction share: one runs at a time, the host's abort and event sink, and a recorder that counts
+   * every request, the pings since the last turn included. `end` gives it all back.
+   */
+  #begin(what: string, options: Pick<TurnOptions, "signal" | "onEvent">) {
+    if (this.#closed) throw new Error(`${what}: the session is closed`);
+    if (this.#running) throw new Error(`${what}: a turn is already running`);
     this.#running = true;
     this.#keepalive?.setIdle(false);
     const model = this.#model;
@@ -474,6 +541,72 @@ export class HarnessSession {
       side("cache_keepalive", message, latencyMs);
       emit({ type: "side_usage", kind: "cache_keepalive", usage: usageOf([message], model, loadout) });
     };
+    /** The effort of the next request, which a lever may move inside a turn. */
+    const effort: { request: Effort | undefined } = { request: reasoning === undefined ? undefined : this.#effort };
+    const wire = wireSetup(loadout.wire, model, this.#sessionId, () => effort.request);
+    const keepalive = this.#keepalive;
+    const streamFn: StreamFn = (requestModel, context, streamOptions) =>
+      this.#options.stream(requestModel, context, { ...streamOptions, ...wire.streamOptions, ...(keepalive === undefined ? {} : { fetch: keepalive.fetch }) });
+    return {
+      model, loadout, thinking, reasoning, abort, emit, recorder, effort, wire, streamFn,
+      request: {
+        model: wire.model,
+        ...(reasoning === undefined ? {} : { reasoning }),
+        cacheRetention: loadout.wire.cache_retention,
+        maxRetries: loadout.wire.max_retries,
+        ...(wire.onPayload === undefined ? {} : { onPayload: wire.onPayload }),
+        convertToLlm: toLlm,
+      } satisfies SummaryConfig,
+      usage: (): TurnUsage => addUsage(idle, {
+        requests: recorder.usage.requests + sideRequests, input: recorder.usage.input_tokens, cacheRead: recorder.usage.cached_input_tokens,
+        cacheWrite: recorder.usage.cache_write_tokens, output: recorder.usage.output_tokens, reasoning: recorder.usage.reasoning_tokens, costUsd: recorder.costUsd,
+      }),
+      end: () => {
+        options.signal?.removeEventListener("abort", onExternalAbort);
+        this.#pingSink = undefined;
+        this.#sideSink = undefined;
+        this.#emit = undefined;
+        this.#running = false;
+        this.#keepalive?.setIdle(true);
+      },
+    };
+  }
+
+  /**
+   * Compacts the conversation now, whatever its size (a person's `/compact`): its summary, asked on the cached prefix,
+   * takes its place, with the recent turns `compaction.keepRecentTurns` keeps. `stopReason` is `compacted`, `nothing`
+   * (no answer to summarize yet), `aborted`, or `compaction_failed` with the error; short of `compacted` the
+   * conversation is as it was.
+   */
+  async compact(options: CompactOptions = {}): Promise<TurnOutcome> {
+    const turn = this.#begin("compact", options);
+    const done = (status: TurnOutcome["status"], stopReason: string, error?: string): TurnOutcome =>
+      ({ status, stopReason, ...(error === undefined ? {} : { error }), finalText: "", usage: turn.usage() });
+    try {
+      if (!this.#history.some((message) => message.role === "assistant")) return done("finished", "nothing");
+      const compacted = await this.#compactNonSystem(
+        this.#history, this.#head(), turn.abort.signal, turn.streamFn, turn.request, turn.recorder, turn.emit, { budgetExceeded: () => false },
+        { kind: "asked", ...(options.instructions === undefined ? {} : { instructions: options.instructions }) },
+      );
+      if (turn.abort.signal.aborted) return done("stopped", "aborted");
+      if ("failure" in compacted) return done("error", "compaction_failed", compacted.failure);
+      this.#replaceHistory(compacted);
+      // The last request is the summary's, on the prefix the conversation just left: nothing will read that cache again.
+      this.#keepalive?.pause();
+      return done("finished", "compacted");
+    } catch (error) {
+      return turn.abort.signal.aborted
+        ? done("stopped", "aborted")
+        : done("error", "harness_error", error instanceof Error ? error.message : String(error));
+    } finally {
+      turn.end();
+    }
+  }
+
+  /** One user turn: the loop until the model's final answer (or a stop), on the conversation so far. */
+  async runTurn(content: string | (TextContent | ImageContent)[], options: TurnOptions = {}): Promise<TurnOutcome> {
+    const turn = this.#begin("runTurn", options);
+    const { model, loadout, thinking, reasoning, abort, emit, recorder, effort, wire, streamFn } = turn;
     const first = this.#turns === 0;
     this.#turns++;
     let retries = 0;
@@ -481,10 +614,7 @@ export class HarnessSession {
     let policy: Policy | undefined;
     const finish = (status: TurnOutcome["status"], stopReason: string, error?: string): TurnOutcome => ({
       status, stopReason, ...(error === undefined ? {} : { error }), finalText: textOf([...this.#history].reverse().find((message) => message.role === "assistant")),
-      usage: addUsage(idle, {
-        requests: recorder.usage.requests + sideRequests, input: recorder.usage.input_tokens, cacheRead: recorder.usage.cached_input_tokens,
-        cacheWrite: recorder.usage.cache_write_tokens, output: recorder.usage.output_tokens, reasoning: recorder.usage.reasoning_tokens, costUsd: recorder.costUsd,
-      }),
+      usage: turn.usage(),
     });
     try {
       const budgets = mergeBudgets(loadout.policy.budgets, options.budgets ?? {});
@@ -514,29 +644,18 @@ export class HarnessSession {
       if (orientation !== undefined) parts.push({ type: "text", text: orientation });
       const merged = mergeText(parts);
       const prompt: AgentMessage = { role: "user", content: merged, timestamp: Date.now() };
-      let requestEffort: Effort | undefined = reasoning === undefined ? undefined : this.#effort;
-      const wire = wireSetup(loadout.wire, model, this.#sessionId, () => requestEffort);
-      const keepalive = this.#keepalive;
-      const streamFn: StreamFn = (requestModel, context, streamOptions) =>
-        this.#options.stream(requestModel, context, { ...streamOptions, ...wire.streamOptions, ...(keepalive === undefined ? {} : { fetch: keepalive.fetch }) });
       const hooks = this.#options.hooks;
       const config: AgentLoopConfig = {
-        model: wire.model,
-        ...(reasoning === undefined ? {} : { reasoning }),
+        ...turn.request,
         sessionId: this.#sessionId,
-        cacheRetention: loadout.wire.cache_retention,
-        maxRetries: loadout.wire.max_retries,
         ...(loadout.wire.max_output_tokens === undefined ? {} : { maxTokens: loadout.wire.max_output_tokens }),
-        ...(wire.onPayload === undefined ? {} : { onPayload: wire.onPayload }),
         toolExecution: loadout.policy.tool_execution,
-        convertToLlm: (messages) => messages.filter((message) =>
-          message.role === "system" || message.role === "user" || message.role === "assistant" || message.role === "toolResult"),
         transformContext: (messages, signal) => this.#inLoop(messages, signal ?? abort.signal, streamFn, config, recorder, emit, policy!),
         prepareRequest: (request) => {
           const next = levers!.requestLevel();
           recorder.requestStart(request.context.messages.length, next?.level, next?.reason);
           if (next === undefined) return undefined;
-          requestEffort = next.level === "off" ? undefined : next.level;
+          effort.request = next.level === "off" ? undefined : next.level;
           return { thinkingLevel: next.level };
         },
         beforeToolCall: async (context, signal) => {
@@ -563,12 +682,14 @@ export class HarnessSession {
           .map((item) => ({ role: "user", content: [{ type: "text", text: item }], timestamp: Date.now() }) as AgentMessage),
       };
       const onEvent = (event: AgentEvent) => {
+        if (event.type === "message_end") this.#adding?.push(event.message);
         recorder.onEvent(event);
         emit({ type: "pi", event });
       };
       // Before the turn: a conversation already past the line is compacted now, so the new message goes after the summary.
       if (!first) await this.#compactHistory(abort.signal, streamFn, config, recorder, emit, policy);
       const context = () => ({ messages: this.#withSystem(this.#history), tools: this.#tools });
+      this.#adding = [];
       const added = await runAgentLoop([prompt], context(), config, onEvent, abort.signal, streamFn);
       this.#commit(added);
       const { attempts } = loadout.policy.retry;
@@ -582,6 +703,7 @@ export class HarnessSession {
         emit({ type: "retry", attempt: streak, of: attempts, delayMs, error: failed.errorMessage });
         if (!(await sleep(delayMs, abort.signal))) break;
         this.#history.pop(); // the failed response never reaches the model: the retry sends the failed request again
+        this.#adding = [];
         const more = await runAgentLoopContinue(context(), config, onEvent, abort.signal, streamFn);
         if (more.some((message) => message.role === "assistant" && message.stopReason !== "error")) streak = 0;
         this.#commit(more);
@@ -598,14 +720,12 @@ export class HarnessSession {
     } catch (error) {
       return finish(abort.signal.aborted ? "stopped" : "error", abort.signal.aborted ? "aborted" : "harness_error", error instanceof Error ? error.message : String(error));
     } finally {
+      this.#adding = undefined;
+      this.#pendingCompaction = undefined;
+      this.#summarizeFrom = 0;
       policy?.dispose();
       await levers?.close().catch(() => undefined);
-      options.signal?.removeEventListener("abort", onExternalAbort);
-      this.#pingSink = undefined;
-      this.#sideSink = undefined;
-      this.#emit = undefined;
-      this.#running = false;
-      this.#keepalive?.setIdle(true);
+      turn.end();
     }
   }
 
@@ -633,19 +753,23 @@ export class HarnessSession {
 
   /** Adds a loop's new messages, applying a compaction made inside the loop (the loop's own context never sees it). */
   #commit(added: AgentMessage[]): void {
-    const pending = this.#pendingCompaction;
+    this.#history = this.#merged(added);
     this.#pendingCompaction = undefined;
-    if (pending === undefined) {
-      this.#history.push(...added);
-      return;
-    }
+    this.#adding = undefined;
+  }
+
+  #merged(added: AgentMessage[]): AgentMessage[] {
+    const pending = this.#pendingCompaction;
+    if (pending === undefined) return [...this.#history, ...added];
     // The loop's context was [system?, ...history, ...added]; the compaction replaced its first `upTo` messages.
     const full = [...this.#withSystem(this.#history), ...added];
-    this.#history = this.#withoutSystem([...(this.#system === undefined ? [] : [this.#system]), pending.summary, ...full.slice(pending.upTo)]);
+    return this.#withoutSystem([...this.#head(), pending.summary, ...full.slice(pending.upTo)]);
   }
 
   /** A compaction made inside the running loop: its summary replaces the loop context's first `upTo` messages. */
   #pendingCompaction: { upTo: number; summary: AgentMessage } | undefined;
+  /** After a summary failed in this turn: the size from which another is worth asking for. */
+  #summarizeFrom = 0;
   /** Assistant messages preserved verbatim across a compaction: their `.usage` reflects the pre-compaction context. */
   readonly #preCompactionUsage = new WeakSet<AgentMessage>();
 
@@ -687,12 +811,15 @@ export class HarnessSession {
     const candidates = compactionSplitCandidates(nonSystem, keepRecentTurns);
     const estimator = this.#options.compaction?.estimator ?? "bytes4";
     const targetBudget = limit - reserve;
-    const headTokens = estimateMessageTokens(head, estimator);
+    const tailMax = this.#options.compaction?.keepRecentTokens ?? Infinity;
+    // The env block comes back after the summary, so it counts beside the head.
+    const headTokens = estimateMessageTokens(head, estimator) + estimateTextTokens(this.#envText(), estimator);
     const summaryMargin = Math.min(1000, Math.max(0, Math.floor(targetBudget * 0.15)));
     for (const splitAt of candidates) {
       if (splitAt === nonSystem.length) return { toSummarize: [...nonSystem], preserved: [] };
       const preserved = nonSystem.slice(splitAt);
-      if (headTokens + summaryMargin + estimateMessageTokens(preserved, estimator) < targetBudget) {
+      const tail = estimateMessageTokens(preserved, estimator);
+      if (tail <= tailMax && headTokens + summaryMargin + tail <= targetBudget / 2) {
         return { toSummarize: nonSystem.slice(0, splitAt), preserved };
       }
     }
@@ -704,72 +831,98 @@ export class HarnessSession {
     head: readonly AgentMessage[],
     signal: AbortSignal,
     streamFn: StreamFn,
-    config: AgentLoopConfig,
+    config: SummaryConfig,
     recorder: Recorder,
     emit: (event: SessionEvent) => void,
-    policy: Policy,
-  ): Promise<{ summary: AgentMessage; preserved: AgentMessage[] } | undefined> {
-    const { limit, reserve } = this.#compactionBounds();
+    policy: Pick<Policy, "budgetExceeded">,
+    cause: CompactionCause = { kind: "full" },
+  ): Promise<{ summary: AgentMessage; preserved: AgentMessage[] } | { failure: string }> {
+    const bounds = this.#compactionBounds();
+    // Asked for with automatic compaction off, the tail only has to fit the window.
+    const limit = bounds.limit > 0 ? bounds.limit : this.#model.contextWindow;
+    const { reserve } = bounds;
     const { toSummarize, preserved } = this.#selectCompactionSplit(nonSystem, head, limit, reserve);
-    const summary = await this.#summarize([...head, ...toSummarize], signal, streamFn, config, recorder, emit);
-    if (summary === undefined) return undefined;
+    const summary = await this.#summarize([...head, ...toSummarize], signal, streamFn, config, recorder, emit, cause, policy);
+    if ("failure" in summary) return summary;
     if (preserved.length > 0) {
       const estimator = this.#options.compaction?.estimator ?? "bytes4";
-      const actualSize = estimateMessageTokens([...head, summary, ...preserved], estimator);
+      const actualSize = estimateMessageTokens([...head, summary.message, ...preserved], estimator);
       if (actualSize + reserve >= limit && !policy.budgetExceeded()) {
-        const fullSummary = await this.#summarize([...head, ...nonSystem], signal, streamFn, config, recorder, emit);
-        if (fullSummary !== undefined) {
-          return { summary: fullSummary, preserved: [] };
-        }
+        const fullSummary = await this.#summarize([...head, ...nonSystem], signal, streamFn, config, recorder, emit, cause, policy);
+        if (!("failure" in fullSummary)) return { summary: fullSummary.message, preserved: [] };
       }
     }
-    return { summary, preserved };
+    return { summary: summary.message, preserved };
   }
 
   /**
    * The summary of a context (system included), asked on the same prefix (system, tools, every message, the request's
-   * reasoning and wire rewrites) so it reads the cache, plus one instruction. Undefined when the call failed: the
-   * conversation then goes on uncompacted (and fails at the window, as without compaction).
+   * reasoning and wire rewrites) so it reads the cache, plus one instruction. A transient provider error is retried as a
+   * turn's is. A failure leaves the conversation uncompacted. The env block (cwd, os) sat in the first message, which the
+   * summary replaces, so it is written again after it.
    */
   async #summarize(
-    messages: AgentMessage[], signal: AbortSignal, streamFn: StreamFn, config: AgentLoopConfig, recorder: Recorder, emit: (event: SessionEvent) => void,
-  ): Promise<AgentMessage | undefined> {
-    const ask: AgentMessage = { role: "user", content: [{ type: "text", text: SUMMARY_INSTRUCTION }], timestamp: Date.now() };
+    messages: AgentMessage[], signal: AbortSignal, streamFn: StreamFn, config: SummaryConfig, recorder: Recorder, emit: (event: SessionEvent) => void,
+    cause: CompactionCause, policy: Pick<Policy, "budgetExceeded">,
+  ): Promise<{ message: AgentMessage } | { failure: string }> {
+    const ask: AgentMessage = { role: "user", content: [{ type: "text", text: summaryRequest(cause) }], timestamp: Date.now() };
     const llm = await config.convertToLlm([...messages, ask]);
-    const started = performance.now();
     const before = this.#sizeOf(messages);
+    const { retry } = this.#loadout.policy;
     let reply: AssistantMessage;
-    try {
-      const stream = await streamFn(this.#model, { messages: llm, tools: this.#tools.map(toToolDeclaration) } as never, {
-        ...(config.reasoning === undefined ? {} : { reasoning: config.reasoning }), sessionId: this.#sessionId, cacheRetention: config.cacheRetention,
-        maxRetries: config.maxRetries, maxTokens: Math.min(this.#model.maxTokens || 16_000, 16_000), signal,
-        ...(config.onPayload === undefined ? {} : { onPayload: config.onPayload }),
-      } as never);
-      reply = await (stream as unknown as { result(): Promise<AssistantMessage> }).result();
-    } catch {
-      return undefined;
+    for (let attempt = 0; ; attempt++) {
+      const started = performance.now();
+      try {
+        const stream = await streamFn(config.model, { messages: llm } as never, { // the tools are on the system message: named again here, they would be sent again
+          ...(config.reasoning === undefined ? {} : { reasoning: config.reasoning }), sessionId: this.#sessionId, cacheRetention: config.cacheRetention,
+          maxRetries: config.maxRetries, maxTokens: Math.min(this.#model.maxTokens || SUMMARY_MAX_TOKENS, SUMMARY_MAX_TOKENS), signal,
+          ...(config.onPayload === undefined ? {} : { onPayload: config.onPayload }),
+        } as never);
+        reply = await (stream as unknown as { result(): Promise<AssistantMessage> }).result();
+      } catch (error) {
+        return { failure: error instanceof Error ? error.message : String(error) };
+      }
+      (this.#sideSink ?? ((kind, message, latency) => recorder.sideRequest(kind, message, latency)))("compaction", reply, performance.now() - started);
+      emit({ type: "side_usage", kind: "compaction", usage: usageOf([reply], this.#model, this.#loadout) });
+      if (reply.stopReason !== "error" || attempt >= retry.attempts || signal.aborted || policy.budgetExceeded() || !isRetryableAssistantError(reply)) break;
+      const delayMs = retryDelayMs(retry, attempt + 1, reply.errorMessage);
+      emit({ type: "retry", attempt: attempt + 1, of: retry.attempts, delayMs, error: reply.errorMessage });
+      if (!(await sleep(delayMs, signal))) break;
     }
-    (this.#sideSink ?? ((kind, message, latency) => recorder.sideRequest(kind, message, latency)))("compaction", reply, performance.now() - started);
-    emit({ type: "side_usage", kind: "compaction", usage: usageOf([reply], this.#model, this.#loadout) });
     const text = textOf(reply).trim();
-    if (reply.stopReason === "error" || reply.stopReason === "aborted" || text === "") return undefined;
+    if (reply.stopReason === "error" || reply.stopReason === "aborted") return { failure: reply.errorMessage ?? reply.stopReason };
+    // Cut at its output limit it lacks what comes last (what is open, the next steps): the conversation stays instead.
+    if (reply.stopReason === "length") return { failure: "the summary was longer than its output limit" };
+    if (text === "") return { failure: "the model answered with no summary" };
     emit({ type: "compacted", summaryTokens: reply.usage.output, before });
-    return { role: "user", content: [{ type: "text", text: `${SUMMARY_PREFIX}\n\n${text}\n\nContinue from here.` }], timestamp: Date.now() };
+    const env = this.#envText() === "" ? [] : [this.#envText()];
+    const next = cause.kind === "full" ? ["Continue from here."] : [];
+    return { message: { role: "user", content: [{ type: "text", text: [SUMMARY_PREFIX, text, ...env, ...next].join("\n\n") }], timestamp: Date.now() } };
   }
 
   /** Between turns: a conversation past the line becomes its summary (plus optional preserved tail) before the next message. */
   async #compactHistory(
-    signal: AbortSignal, streamFn: StreamFn, config: AgentLoopConfig, recorder: Recorder, emit: (event: SessionEvent) => void, policy: Policy,
+    signal: AbortSignal, streamFn: StreamFn, config: SummaryConfig, recorder: Recorder, emit: (event: SessionEvent) => void, policy: Policy,
   ): Promise<void> {
     if (policy.budgetExceeded()) return;
     const context = this.#withSystem(this.#history);
     if (!this.#overLine(context)) return;
-    const head = this.#system === undefined ? [] : [this.#system];
-    const compacted = await this.#compactNonSystem(this.#history, head, signal, streamFn, config, recorder, emit, policy);
-    if (compacted !== undefined) {
-      this.#markPreCompaction(compacted.preserved);
-      this.#history = [compacted.summary, ...compacted.preserved];
-    }
+    this.#replaceHistory(await this.#compactNonSystem(this.#history, this.#head(), signal, streamFn, config, recorder, emit, policy));
+  }
+
+  /** The env block (cwd, os) the first message opens with; empty on a loadout without one. */
+  #envText(): string {
+    return this.#loadout.context.env === "user" ? envBlock(this.env) : "";
+  }
+
+  #head(): AgentMessage[] {
+    return this.#system === undefined ? [] : [this.#system];
+  }
+
+  #replaceHistory(compacted: { summary: AgentMessage; preserved: AgentMessage[] } | { failure: string }): void {
+    if ("failure" in compacted) return;
+    this.#markPreCompaction(compacted.preserved);
+    this.#history = [compacted.summary, ...compacted.preserved];
   }
 
   /**
@@ -780,11 +933,16 @@ export class HarnessSession {
     messages: AgentMessage[], signal: AbortSignal, streamFn: StreamFn, config: AgentLoopConfig, recorder: Recorder, emit: (event: SessionEvent) => void, policy: Policy,
   ): Promise<AgentMessage[]> {
     const pending = this.#pendingCompaction;
-    const head = this.#system === undefined ? [] : [this.#system];
+    const head = this.#head();
     const current = pending === undefined ? messages : [...head, pending.summary, ...messages.slice(pending.upTo)];
-    if (policy.budgetExceeded() || !this.#overLine(current)) return current;
+    const size = this.#sizeOf(current);
+    if (policy.budgetExceeded() || size < this.#summarizeFrom || !this.#overLine(current)) return current;
     const compacted = await this.#compactNonSystem(current.slice(head.length), head, signal, streamFn, config, recorder, emit, policy);
-    if (compacted === undefined) return current;
+    if ("failure" in compacted) {
+      this.#summarizeFrom = size * 1.1; // the same request would most likely fail again, so not before every step
+      return current;
+    }
+    this.#summarizeFrom = 0;
     this.#markPreCompaction(compacted.preserved);
     // The loop keeps sending its full context; from now on its first (messages.length - preserved.length) entries are this summary.
     this.#pendingCompaction = { upTo: messages.length - compacted.preserved.length, summary: compacted.summary };
@@ -797,16 +955,33 @@ const clip = (text: string, max: number) => (text.length <= max ? text : `${text
 /**
  * A conversation another surface (or another engine) left, as one this session can continue: the model's own roles
  * only, and every call of a tool this session does not declare (with its result) as text, since a provider refuses a
- * call to a tool it was not given. What the model said and saw stays; only the form of those calls changes.
+ * call to a tool it was not given. What the model said and saw stays; only the form of those calls changes. A call with
+ * no result (its session ended while it ran) gets one that says its outcome is unknown.
  */
 export function portableMessages(messages: readonly unknown[], declared: ReadonlySet<string>): AgentMessage[] {
   const foreign = new Map<string, string>();
   const out: AgentMessage[] = [];
+  const open = new Map<string, string>();
+  /** Results as text of the running batch: they follow its last tool result, which a provider wants right after the calls. */
+  const asText: AgentMessage[] = [];
+  const closeCalls = (timestamp: number) => {
+    for (const [toolCallId, toolName] of open) {
+      out.push({ role: "toolResult", toolCallId, toolName, content: [{ type: "text", text: CUT_CALL }], isError: true, timestamp } as AgentMessage);
+    }
+    open.clear();
+    out.push(...asText.splice(0));
+  };
   for (const raw of messages) {
     const message = raw as AgentMessage & { content?: unknown; toolCallId?: unknown; isError?: unknown };
+    if (message.role === "toolResult") open.delete(String(message.toolCallId));
+    else closeCalls(message.timestamp ?? Date.now());
     if (message.role === "assistant" && Array.isArray(message.content)) {
       const content = message.content.map((part) => {
-        if (part.type !== "toolCall" || declared.has(String(part.name))) return part;
+        if (part.type !== "toolCall") return part;
+        if (declared.has(String(part.name))) {
+          if ((message as AssistantMessage).stopReason === "toolUse") open.set(String(part.id), String(part.name));
+          return part;
+        }
         foreign.set(String(part.id), String(part.name));
         return { type: "text" as const, text: `[called ${String(part.name)} ${clip(JSON.stringify(part.arguments ?? {}), 2_000)}]` };
       });
@@ -822,13 +997,17 @@ export function portableMessages(messages: readonly unknown[], declared: Readonl
       const text = Array.isArray(message.content)
         ? (message.content as unknown as Record<string, unknown>[]).map((part) => (part.type === "text" ? String(part.text) : `[${String(part.type)}]`)).join("")
         : "";
-      out.push({ role: "user", content: [{ type: "text", text: `[${name} ${message.isError === true ? "failed" : "returned"}] ${clip(text, 4_000)}` }], timestamp: message.timestamp ?? Date.now() } as AgentMessage);
+      asText.push({ role: "user", content: [{ type: "text", text: `[${name} ${message.isError === true ? "failed" : "returned"}] ${clip(text, 4_000)}` }], timestamp: message.timestamp ?? Date.now() } as AgentMessage);
       continue;
     }
     if (message.role === "user" || message.role === "assistant") out.push(message);
   }
+  closeCalls(Date.now());
   return out;
 }
+
+/** The result of a call whose session ended before it did: what the model must know before it makes the call again. */
+const CUT_CALL = "Interrupted: the session ended while this ran, so its outcome is unknown. It may have taken effect or may still be running; check before you run it again.";
 
 /** Adjacent text parts as one (the env block, the message, the orientation), images in place. */
 function mergeText(parts: (TextContent | ImageContent)[]): (TextContent | ImageContent)[] {

@@ -74,7 +74,7 @@ inside) and `dist/lib.d.ts` (`types/lib.d.ts`, written by hand and structural, s
   The loop, policy, retries, wire and keep-alive are `runHarness`'s; on top: steering (`steering()` drained after each
   tool batch), `hooks.beforeCall` on every call (direct, or made from a program or exec cell: `src/tools/hooks.ts`)
   and `afterCall` notes, nested calls as events, the keep-alive kept across turns (pings between turns billed to the
-  next), compaction past `compactAt` of the window (a summary asked on the same prefix), and restored conversations
+  next), compaction past `compactAt` of the window (a summary asked on the same prefix) or on request (`compact({instructions})`, a person's `/compact`), a `sessionId` the host keeps for a conversation (its prompt cache key, so a restored one reads the same cache), and restored conversations
   made portable (calls of tools the session lacks become text).
 - `appLoadoutFor(model)` (`src/app-loadouts.ts`): `app-gpt` (v4-sol's exec surface, over HTTP) for a GPT model on a
   Responses API, `app-claude` (v4-opus) for every other model; both without discovery, travel_jit and unmet_target,
