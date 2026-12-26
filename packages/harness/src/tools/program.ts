@@ -14,7 +14,8 @@
  *
  * Budgets instead of small caps (the product's caveman_code stops at 8 calls a cell, which makes bulk work impossible):
  * at most `max_calls` tool calls a program, at most `concurrency` running at once (more wait their turn), and
- * `timeout_s` of wall time; a program that runs out reports the output so far and why it stopped. Printed output past
+ * `timeout_s` of its own time: the clock stands still while a call runs, since each call has its own limit (a command's
+ * timeout, a server's, a person's answer to an approval); a program that runs out reports the output so far and why it stopped. Printed output past
  * `max_output_bytes` keeps its head and tail, and the whole output goes to a file named in the result. Every result
  * ends with one status line: tool calls made and wall time.
  */
@@ -23,6 +24,7 @@ import type { CodemodeJsonSchema, CodemodeOutputItem, CodemodeTool } from "@eare
 import type { ExecEnv } from "../env/types.ts";
 import type { McpToolHandle } from "../mcp.ts";
 import { scriptProblem, type SavedScript, type ScriptStore } from "../scripts.ts";
+import { cutBytes } from "./cap.ts";
 import { applyEdits } from "./edit-apply.ts";
 import { editableText, withFiles } from "./file-edit.ts";
 import { CellSandbox, quickjsModule } from "./exec/codemode.ts";
@@ -151,11 +153,15 @@ class Gate {
 
 const show = (value: unknown): string => (typeof value === "string" ? value : JSON.stringify(value, null, 1) ?? String(value));
 
+const exactIntegers = (_key: string, value: unknown, context?: { source?: string }): unknown =>
+  typeof value === "number" && !Number.isSafeInteger(value) && context?.source !== undefined && /^-?\d+$/u.test(context.source) ? context.source : value;
+
 function parsed(text: string): unknown {
   const trimmed = text.trim();
   if (trimmed === "" || !"[{\"0123456789-tfn".includes(trimmed[0]!)) return text;
   try {
-    return JSON.parse(trimmed);
+    // An id past 2^53 would come back as another number: it stays the text it was.
+    return /\d{16}/u.test(trimmed) ? JSON.parse(trimmed, exactIntegers as Parameters<typeof JSON.parse>[1]) : JSON.parse(trimmed);
   } catch {
     return text;
   }
@@ -187,13 +193,29 @@ const firstSentence = (text: string): string => {
 export const programSignature = (tool: McpToolHandle): string =>
   `${tool.qualified}({${fields(tool.inputSchema, 0)}})${tool.description.trim() === "" ? "" : `: ${firstSentence(tool.description)}`}`;
 
-/** Signatures past this many characters in all are listed by name only (describe() still returns each schema). */
-const SIGNATURE_BUDGET = 8_000;
+/** Signatures up to this many characters in all; the tools past them are listed by name only (describe() returns any schema). */
+const SIGNATURE_BUDGET = 16_000;
+
+/** The tools whose signatures fit the budget, in order, and the names of the rest. */
+function signaturesWithin(mcp: readonly McpToolHandle[]): { listed: string[]; named: string[] } {
+  const listed: string[] = [];
+  const named: string[] = [];
+  let used = 0;
+  for (const tool of mcp) {
+    const signature = programSignature(tool);
+    if (used + signature.length + 1 > SIGNATURE_BUDGET) named.push(tool.qualified);
+    else {
+      listed.push(signature);
+      used += signature.length + 1;
+    }
+  }
+  return { listed, named };
+}
 
 /**
  * The tool's description: what a program can call. Connector tools are listed one signature a line (arguments, their
  * types, and the first sentence of the tool's description), so a program can be written without a describe() round
- * trip; a server whose signatures would pass SIGNATURE_BUDGET is listed by name only.
+ * trip; past SIGNATURE_BUDGET the rest are listed by name.
  */
 export function programDescription(
   mcp: readonly McpToolHandle[],
@@ -217,12 +239,12 @@ export function programDescription(
     );
   }
   if (mcp.length > 0) {
-    const signatures = mcp.map(programSignature);
-    const listed = signatures.join("\n").length <= SIGNATURE_BUDGET;
+    const { listed, named } = signaturesWithin(mcp);
     lines.push(
       "Connector tools: await tools.<name>(args) returns the result parsed as JSON (an MCP error throws); describe(name) returns",
-      `a tool's full description and input schema.${listed ? "" : ` Names: ${mcp.map((tool) => tool.qualified).join(", ")}.`}`,
-      ...(listed ? signatures : []),
+      "a tool's full description and input schema.",
+      ...listed,
+      ...(named.length === 0 ? [] : [`${listed.length === 0 ? "By name" : "More, by name"} (describe one before you call it): ${named.join(", ")}.`]),
     );
   }
   if (limits.ask || extras?.ask === true) {
@@ -247,7 +269,7 @@ export function programDescription(
         `${script.name}({${Object.keys(script.params).join(", ")}}): ${firstSentence(script.description)}${Object.keys(script.params).length === 0 ? "" : ` Params: ${Object.entries(script.params).map(([name, meaning]) => `${name}: ${meaning}`).join("; ")}.`}`)),
     );
   }
-  lines.push(`Limits: ${limits.max_calls} tool calls, ${limits.concurrency} at once, ${limits.timeout_s} s per program; long printed output is cut to its head and tail.`);
+  lines.push(`Limits: ${limits.max_calls} tool calls, ${limits.concurrency} at once, ${limits.timeout_s} s per program (time in a call is not counted); long printed output is cut to its head and tail.`);
   return lines.join("\n");
 }
 
@@ -268,6 +290,63 @@ const run_script = async (name, params = {}) => {
   return await script(params ?? {});
 };
 `;
+}
+
+/** No program runs longer than this, its calls included. */
+const MAX_WALL_MS = 6 * 3_600_000;
+
+/** A program's own running time: it stands still while any of its calls runs, and `expire` is called when it is used up. */
+class ProgramClock {
+  #left: number;
+  #since = 0;
+  #calls = 0;
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  readonly #expire: () => void;
+  #ended = false;
+  expired = false;
+
+  constructor(ms: number, expire: () => void) {
+    this.#left = ms;
+    this.#expire = expire;
+    this.#run();
+  }
+
+  #run(): void {
+    if (this.#ended) return; // a call that settles after its program must not start the clock again
+    this.#since = performance.now();
+    this.#timer = setTimeout(() => {
+      this.expired = true;
+      this.#expire();
+    }, Math.max(0, this.#left));
+  }
+
+  #pause(): void {
+    if (this.#timer !== undefined) clearTimeout(this.#timer);
+    this.#timer = undefined;
+  }
+
+  end(): void {
+    this.#ended = true;
+    this.#pause();
+  }
+
+  /** The same functions, their calls outside the program's time. */
+  outside(tools: CodemodeTool[]): CodemodeTool[] {
+    return tools.map((tool) => ({
+      ...tool,
+      execute: async (raw: unknown, context: unknown) => {
+        if (this.#calls++ === 0 && this.#timer !== undefined) {
+          this.#pause();
+          this.#left -= performance.now() - this.#since;
+        }
+        try {
+          return await tool.execute(raw as never, context as never);
+        } finally {
+          if (--this.#calls === 0 && !this.expired) this.#run();
+        }
+      },
+    }) as CodemodeTool);
+  }
 }
 
 /** One tool call of a program and how far it got. */
@@ -526,7 +605,7 @@ export function programTool(
         inputSchema: handle.inputSchema as CodemodeJsonSchema,
         execute: (raw, { signal: callSignal }) => counted(handle.qualified, async () => {
           const { text, isError } = await handle.call(isRecord(raw) ? raw : {}, callSignal);
-          if (isError) throw new Error(`${handle.qualified}: ${text}`);
+          if (isError) throw new Error(`${handle.qualified}: ${text}\nIt takes ${programSignature(handle)}`);
           return parsed(text);
         }, callSignal),
       }));
@@ -538,21 +617,29 @@ export function programTool(
       // With no sandbox the env is the host itself: bash, read, write and edit do not exist; subagent still stays hooked.
       const sandboxOnly = new Set(["bash", "read", "write", "edit"]);
       const touching = sandboxGlobals.filter((tool) => HOOKED_GLOBALS.has(tool.name) && (limits.sandbox || !sandboxOnly.has(tool.name)));
-      const globals = [...hookTools(touching, nested, id), ...sandboxGlobals.filter((tool) => !HOOKED_GLOBALS.has(tool.name))];
-      const sandbox = new CellSandbox({ timeoutMs: limits.timeout_s * 1000, tools: hookTools(connectorTools, nested, id, (name) => byName.get(name)), globals },
+      const clock = new ProgramClock(limits.timeout_s * 1000, () => {
+        stopped ??= `the program ran for its ${limits.timeout_s} s, not counting its calls`;
+        abort.abort(new Error(stopped));
+      });
+      // Outside the hooks: a person's answer to an approval is the call's time, not the program's.
+      const globals = clock.outside([...hookTools(touching, nested, id), ...sandboxGlobals.filter((tool) => !HOOKED_GLOBALS.has(tool.name))]);
+      const tools = clock.outside(hookTools(connectorTools, nested, id, (name) => byName.get(name)));
+      const sandbox = new CellSandbox({ timeoutMs: MAX_WALL_MS, tools, globals },
         (item: CodemodeOutputItem) => { if (item.type === "text") output.push(item.text.endsWith("\n") ? item.text : `${item.text}\n`); });
       let result;
       try {
         const prelude = `${scripts === undefined ? "" : scriptPrelude(scripts.list())}${handNames.length === 0 ? "" : handsPrelude(handNames)}`;
         result = await sandbox.execute(`${prelude}return await (async () => {\n${params.code}\n})();`, { store: {}, signal: abort.signal });
       } finally {
+        clock.end();
         signal?.removeEventListener("abort", onAbort);
       }
       if (result.ok && result.value !== undefined && result.value !== null) output.push(`${show(result.value)}\n`);
       let failure: string | undefined;
       if (!result.ok) {
         const { error } = result;
-        failure = error.kind === "script" ? (error.stack ?? `${error.name ?? "Error"}: ${error.message}`) : error.message;
+        failure = clock.expired ? stopped! : error.kind === "script" ? (error.stack ?? `${error.name ?? "Error"}: ${error.message}`) : error.message;
+        failure = failure.replace(" searchTools(query) finds tools by topic.", ""); // pi-codemode's hint: there is none here
       }
       const full = output.join("");
       let text = full;
@@ -568,7 +655,7 @@ export function programTool(
           }
         }
         const cut = Buffer.byteLength(full, "utf8") - 2 * half;
-        text = `${full.slice(0, half)}\n[... ${cut} bytes cut${spill === undefined ? "" : `; the whole output is in ${spill}`} ...]\n${full.slice(-half)}`;
+        text = `${cutBytes(full, half, "start")}\n[... ${cut} bytes cut${spill === undefined ? "" : `; the whole output is in ${spill}`} ...]\n${cutBytes(full, half, "end")}`;
       }
       const seconds = ((performance.now() - started) / 1000).toFixed(1);
       const status = `[program ${failure === undefined ? "finished" : "failed"}: ${Math.min(calls, limits.max_calls)} tool calls, ${seconds} s${stopped === undefined ? "" : `; ${stopped}`}]`;
