@@ -101,70 +101,104 @@ function transportOf(server: string, config: McpServerConfig, options: ConnectMc
   });
 }
 
-/** The promise's answer, or the signal's reason as soon as it aborts. */
-function orAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (signal === undefined) return promise;
-  signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
-  });
+/** How long a server may take to connect. */
+const CONNECT_TIMEOUT_MS = 120_000;
+
+/** What `start` answers, or the signal's reason as soon as it aborts; nothing starts once it has. */
+async function orAborted<T>(start: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  signal?.throwIfAborted();
+  if (signal === undefined) return start();
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => signal.addEventListener("abort", onAbort = () => reject(signal.reason), { once: true }));
+  try {
+    return await Promise.race([start(), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 /** One server's client, connected again on the next call after it dropped. */
 class McpConnection {
   readonly #server: string;
-  readonly #open: () => Promise<McpClient>;
+  readonly #make: () => { client: McpClient; transport: McpTransport };
   #client: McpClient | undefined;
   #opening: Promise<McpClient> | undefined;
+  /** Every client not yet closed, with its calls in flight: the current one, one being connected, ones an expired session retired. */
+  readonly #calls = new Map<McpClient, number>();
   #closed = false;
 
-  constructor(server: string, open: () => Promise<McpClient>) {
+  constructor(server: string, make: () => { client: McpClient; transport: McpTransport }) {
     this.#server = server;
-    this.#open = open;
+    this.#make = make;
   }
 
   /** The live client; calls that find it gone wait for the same new one. */
-  client(): Promise<McpClient> {
-    if (this.#closed) return Promise.reject(new McpConnectionClosedError(`${this.#server} is closed`));
-    if (this.#client?.connectionState === "connected") return Promise.resolve(this.#client);
-    this.#opening ??= this.#open().then(async (client) => {
-      if (this.#closed) {
-        await client.close().catch(() => undefined);
-        throw new McpConnectionClosedError(`${this.#server} is closed`);
-      }
-      this.#client = client;
-      return client;
-    }).finally(() => {
+  async client(): Promise<McpClient> {
+    if (this.#closed) throw new McpConnectionClosedError(`${this.#server} is closed`);
+    if (this.#client?.connectionState === "connected") return this.#client;
+    this.#opening ??= this.#connect().finally(() => {
       this.#opening = undefined;
     });
     return this.#opening;
   }
 
-  async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<CallToolResult> {
-    const options = signal === undefined ? {} : { signal };
-    const client = await orAborted(this.client(), signal);
+  async #connect(): Promise<McpClient> {
+    const { client, transport } = this.#make();
+    if (this.#client !== undefined) this.#retire(this.#client);
+    this.#calls.set(client, 0);
+    let late = false;
+    // The client bounds its requests, not the notification that ends the handshake.
+    const timer = setTimeout(() => {
+      late = true;
+      void client.close().catch(() => undefined);
+    }, CONNECT_TIMEOUT_MS);
     try {
-      return await client.callTool(name, args, options);
+      await client.connect(transport);
+      return this.#client = client;
     } catch (error) {
+      this.#calls.delete(client);
+      throw late ? new Error(`${this.#server} did not connect within ${CONNECT_TIMEOUT_MS / 1000} s`) : error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** No new calls go to it; it closes once the ones in flight have their own answers. */
+  #retire(client: McpClient): void {
+    if (this.#client === client) this.#client = undefined;
+    if (this.#calls.get(client) !== 0) return;
+    this.#calls.delete(client);
+    void client.close().catch(() => undefined);
+  }
+
+  async #callOn(client: McpClient, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<CallToolResult> {
+    this.#calls.set(client, (this.#calls.get(client) ?? 0) + 1);
+    try {
+      return await client.callTool(name, args, signal === undefined ? {} : { signal });
+    } catch (error) {
+      if (!(error instanceof McpConnectionClosedError) || this.#closed) throw error;
+      throw new Error(`${this.#server} stopped before it answered: the call may have taken effect, so check before you repeat it. The next call connects to it again.`);
+    } finally {
+      this.#calls.set(client, this.#calls.get(client)! - 1);
+      if (client !== this.#client) this.#retire(client);
+    }
+  }
+
+  async callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<CallToolResult> {
+    const client = await orAborted(() => this.client(), signal);
+    try {
+      return await this.#callOn(client, name, args, signal);
+    } catch (error) {
+      if (!(error instanceof McpSessionExpiredError)) throw error;
       // The server doesn't know this session, so it ran nothing: the call is made again in a new one.
-      if (error instanceof McpSessionExpiredError) {
-        if (this.#client === client) this.#client = undefined;
-        void client.close().catch(() => undefined);
-        return (await orAborted(this.client(), signal)).callTool(name, args, options);
-      }
-      if (error instanceof McpConnectionClosedError && !this.#closed) {
-        throw new Error(`${this.#server} stopped before it answered: the call may have taken effect, so check before you repeat it. The next call connects to it again.`);
-      }
-      throw error;
+      this.#retire(client);
+      return this.#callOn(await orAborted(() => this.client(), signal), name, args, signal);
     }
   }
 
   async close(): Promise<void> {
     this.#closed = true;
-    await this.#opening?.catch(() => undefined);
-    await this.#client?.close().catch(() => undefined);
+    await Promise.all([...this.#calls.keys()].map((client) => client.close().catch(() => undefined)));
   }
 }
 
@@ -181,11 +215,10 @@ export async function connectMcp(servers: Record<string, McpServerConfig>, optio
   const failed: McpSession["failed"] = [];
   try {
     for (const [server, config] of Object.entries(servers).sort(([a], [b]) => (a < b ? -1 : 1))) {
-      const connection = new McpConnection(server, async () => {
-        const client = new McpClient({ name: options.clientName ?? "caveman-harness", version: "4", requestTimeoutMs: options.timeoutMs ?? 120_000 });
-        await client.connect(transportOf(server, config, options));
-        return client;
-      });
+      const connection = new McpConnection(server, () => ({
+        client: new McpClient({ name: options.clientName ?? "caveman-harness", version: "4", requestTimeoutMs: options.timeoutMs ?? 120_000 }),
+        transport: transportOf(server, config, options),
+      }));
       let listed: McpTool[];
       try {
         listed = await (await connection.client()).listTools();

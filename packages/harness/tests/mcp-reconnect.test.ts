@@ -29,16 +29,20 @@ test("a stdio server that exits is started again on the next call, once for call
   await assert.rejects(pid.call({}), /dies is closed/u, "a closed session starts nothing");
 });
 
-test("a call an HTTP server refuses for an expired session is made again in a new one", async () => {
+/** An HTTP MCP server with one tool, `hit`: its sessions can be forgotten, and `hold` keeps a request from its answer. */
+async function httpServer() {
   const sessions = new Set<string>();
   const ran: string[] = [];
+  const state: { hold?: (method: string) => Promise<void> | undefined } = {};
   const server = createServer((request, response) => {
     let body = "";
-    request.on("data", (chunk) => (body += chunk)).on("end", () => {
+    request.on("data", (chunk) => (body += chunk)).on("end", async () => {
       if (request.method !== "POST") return void response.writeHead(405).end();
       const message = JSON.parse(body) as { id?: number; method: string; params?: { protocolVersion?: string } };
       const sessionId = request.headers["mcp-session-id"] as string | undefined;
-      if (message.method !== "initialize" && !sessions.has(sessionId ?? "")) return void response.writeHead(404).end("unknown session");
+      const known = message.method === "initialize" || sessions.has(sessionId ?? "");
+      await state.hold?.(message.method);
+      if (!known) return void response.writeHead(404).end("unknown session");
       if (message.id === undefined) return void response.writeHead(202).end();
       const answer = (result: unknown, headers = {}) =>
         response.writeHead(200, { "content-type": "application/json", ...headers }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
@@ -53,17 +57,49 @@ test("a call an HTTP server refuses for an expired session is made again in a ne
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const session = await connectMcp({ web: { type: "http", url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp` } });
+  return { sessions, ran, state, session, hit: session.tools[0]!, stop: () => { server.closeAllConnections(); server.close(); } };
+}
+
+test("calls an HTTP server refuses for an expired session are made again in a new one, each once", async () => {
+  const { sessions, ran, state, session, hit, stop } = await httpServer();
   try {
-    const session = await connectMcp({ web: { type: "http", url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp` } });
-    const hit = session.tools[0]!;
     assert.equal((await hit.call({})).text, "ok");
     sessions.clear();
-    assert.equal((await hit.call({})).text, "ok");
-    assert.equal(ran.length, 2, "each call ran once");
-    assert.notEqual(ran[0], ran[1]);
+    // The refusals arrive one after another: the first must not take the others' answers away.
+    let nth = 0;
+    state.hold = (method) => (method === "tools/call" ? new Promise((done) => setTimeout(done, 60 * nth++)) : undefined);
+    assert.deepEqual((await Promise.all([hit.call({}), hit.call({}), hit.call({})])).map((result) => result.text), ["ok", "ok", "ok"]);
+    assert.equal(ran.length, 4, "each call ran once");
+    assert.equal(new Set(ran).size, 2, "one new session for all three");
     await session.close();
   } finally {
-    server.closeAllConnections();
-    server.close();
+    stop();
+  }
+});
+
+test("a session closes at once while a server stalls on connecting again", async () => {
+  const { sessions, state, session, hit, stop } = await httpServer();
+  try {
+    sessions.clear();
+    const stalled = Promise.withResolvers<void>();
+    state.hold = (method) => {
+      if (method !== "notifications/initialized") return undefined;
+      stalled.resolve();
+      return new Promise(() => undefined);
+    };
+    const abort = new AbortController();
+    const call = assert.rejects(hit.call({}, abort.signal), /the person stopped it/u);
+    await stalled.promise;
+    abort.abort(new Error("the person stopped it"));
+    await call;
+    const started = performance.now();
+    await session.close();
+    assert.ok(performance.now() - started < 2_000, "the handshake is dropped, not waited for");
+    // A rejection nobody hears would end the process.
+    await assert.rejects(hit.call({}, abort.signal), /the person stopped it/u);
+    await new Promise((done) => setTimeout(done, 20));
+  } finally {
+    stop();
   }
 });
