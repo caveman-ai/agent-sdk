@@ -152,22 +152,29 @@ const namesTool = (rule: GateRule, tool: string): boolean => {
 
 /**
  * A gate on the surface the agent runs on. A rule that names a built-in tool this loadout does not have also covers the
- * tools that do its work here, right after the rule itself. Their arguments differ, so its `when` and its summary
- * function do not carry over: such a call always asks.
+ * tools that do its work here. Rules that name such a tool themselves still speak first (the first match decides), at
+ * the strictest risk any of them asks for; what they leave open, the covering rule asks. The tools' arguments differ, so
+ * a covering rule carries neither the `when` nor the summary function of the one it stands for.
  */
 function gateOn(loadout: { readonly tools: Readonly<Record<string, unknown>> }, gate: GateConfig | undefined): GateConfig | undefined {
   if (gate?.rules === undefined) return gate;
-  const rules = gate.rules.flatMap((rule): GateRule[] => {
+  const riskOf = (rule: GateRule) => rule.risk ?? gate.defaultRisk ?? "high";
+  const covering = gate.rules.flatMap((rule): (GateRule & { tool: string })[] => {
     const elsewhere = Object.keys(EQUIVALENT_TOOLS).filter((tool) => !(tool in loadout.tools) && namesTool(rule, tool));
     const here = new Set(elsewhere.flatMap((tool) => EQUIVALENT_TOOLS[tool]!).filter((tool) => tool in loadout.tools && !namesTool(rule, tool)));
-    return [rule, ...[...here].map((tool): GateRule => ({
+    return [...here].map((tool) => ({
       tool,
+      risk: riskOf(rule),
       ...(rule.action === undefined ? {} : { action: rule.action }),
-      ...(rule.risk === undefined ? {} : { risk: rule.risk }),
       ...(typeof rule.summary === "string" ? { summary: rule.summary } : {}),
-    }))];
+    }));
   });
-  return { ...gate, rules };
+  if (covering.length === 0) return gate;
+  const strictest = (rule: GateRule): GateRule => {
+    const risks = covering.filter((cover) => namesTool(rule, cover.tool)).map(riskOf);
+    return risks.length === 0 ? rule : { ...rule, risk: risks.reduce((left, right) => stricterRisk(left, right)!, riskOf(rule)) };
+  };
+  return { ...gate, rules: [...gate.rules, ...covering].map(strictest) };
 }
 
 interface SubagentLedger {

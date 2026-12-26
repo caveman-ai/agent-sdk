@@ -666,20 +666,20 @@ test("children run on their model's own surface by default; a raised subagentMax
 test("a Gate rule for one surface's tool holds where another surface does its work", async () => {
   const gpt = { ...fakeModel, id: "gpt-5.4", name: "GPT 5.4", api: "openai-responses", provider: "openai", baseUrl: "https://api.openai.com/v1" };
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "agent-sdk-gate-surface-")));
-  const coder = (rule: GateRule) => defineAgent({ name: "coder", instructions: "CODER_AGENT", computer: "full", gate: { rules: [rule] } });
+  const coder = (rules: GateRule[]) => defineAgent({ name: "coder", instructions: "CODER_AGENT", computer: "full", gate: { rules } });
   const root = defineAgent({ name: "root", instructions: "ROOT_AGENT", computer: "none" });
   const calls = [
     { id: "tc_write", name: "write", arguments: { path: "out.txt", content: "x" } },
     { id: "tc_bash", name: "bash", arguments: { command: "echo hi" } },
   ];
-  const run = async (rule: GateRule, nested: boolean) => {
-    const asked: string[] = [];
-    const agent = coder(rule);
+  const requests = async (rules: GateRule[], nested: boolean) => {
+    const asked: { tool: string; risk: string; action: string }[] = [];
+    const agent = coder(rules);
     const turns = { root: 0, coder: 0 };
     await runInProcess({
       agent: nested ? root : agent, task: "edit", cwd: dir, model: gpt,
       subagents: { coder: agent }, ...(nested ? { subagentMaxDepth: 2 } : {}),
-      gateProvider: { requestApproval: async (request) => { asked.push(request.tool); return { gateId: request.gateId, status: "denied" }; } },
+      gateProvider: { requestApproval: async (request) => { asked.push({ tool: request.tool, risk: request.risk, action: request.action }); return { gateId: request.gateId, status: "denied" }; } },
       stream: (_model: any, context: any) => {
         const who = String(context.messages?.[0]?.content ?? "").includes("CODER_AGENT") ? "coder" : "root";
         const first = ++turns[who] === 1;
@@ -690,6 +690,7 @@ test("a Gate rule for one surface's tool holds where another surface does its wo
     });
     return asked;
   };
+  const run = async (rule: GateRule, nested: boolean) => (await requests([rule], nested)).map((request) => request.tool);
   for (const nested of [false, true]) {
     assert.deepEqual(await run({ tool: "apply_patch" }, nested), ["write"]);
     assert.deepEqual(await run({ tool: "exec_command", when: () => false }, nested), ["bash"], "a condition on other arguments does not carry over");
@@ -697,6 +698,10 @@ test("a Gate rule for one surface's tool holds where another surface does its wo
     assert.deepEqual(await run({ tool: "exec" }, nested), ["write", "bash"]);
     assert.deepEqual(await run({ tool: "bash" }, nested), ["bash"]);
     assert.deepEqual(await run({ tool: "edit" }, nested), [], "a tool this surface has is matched by its own name only");
+    const both = (patch: GateRule, own: GateRule) => requests([{ tool: "apply_patch", action: "patch", ...patch }, { tool: "write", action: "write", ...own }], nested);
+    assert.deepEqual(await both({ risk: "low" } as GateRule, { risk: "critical" } as GateRule), [{ tool: "write", risk: "critical", action: "write" }], "a stricter rule for the tool itself applies");
+    assert.deepEqual(await both({ risk: "critical" } as GateRule, { risk: "low" } as GateRule), [{ tool: "write", risk: "critical", action: "write" }], "and never lowers the risk");
+    assert.deepEqual(await both({ risk: "medium" } as GateRule, { when: () => false } as unknown as GateRule), [{ tool: "write", risk: "medium", action: "patch" }], "what its condition leaves open still asks");
   }
   assert.equal(existsSync(join(dir, "out.txt")), true, "the ungated write ran");
 });
