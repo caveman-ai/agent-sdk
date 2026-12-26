@@ -721,6 +721,8 @@ export class HarnessSession {
       return finish(abort.signal.aborted ? "stopped" : "error", abort.signal.aborted ? "aborted" : "harness_error", error instanceof Error ? error.message : String(error));
     } finally {
       this.#adding = undefined;
+      this.#pendingCompaction = undefined;
+      this.#summarizeFrom = 0;
       policy?.dispose();
       await levers?.close().catch(() => undefined);
       turn.end();
@@ -753,7 +755,6 @@ export class HarnessSession {
   #commit(added: AgentMessage[]): void {
     this.#history = this.#merged(added);
     this.#pendingCompaction = undefined;
-    this.#summarizeFrom = 0;
     this.#adding = undefined;
   }
 
@@ -941,6 +942,7 @@ export class HarnessSession {
       this.#summarizeFrom = size * 1.1; // the same request would most likely fail again, so not before every step
       return current;
     }
+    this.#summarizeFrom = 0;
     this.#markPreCompaction(compacted.preserved);
     // The loop keeps sending its full context; from now on its first (messages.length - preserved.length) entries are this summary.
     this.#pendingCompaction = { upTo: messages.length - compacted.preserved.length, summary: compacted.summary };

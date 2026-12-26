@@ -248,12 +248,14 @@ test("in one long turn, a kept tail leaves room: compactions stay far apart", as
   }
 });
 
-test("in one long turn, a summary that failed is asked for again only once the conversation has grown", async () => {
+/** A turn of `steps` calls whose summary requests `summary` answers; the call count each one was asked at. */
+async function longTurn(steps: number, summary: (asked: number) => ReturnType<typeof fauxStep>, reply?: (call: number) => ReturnType<typeof fauxStep> | undefined): Promise<number[]> {
   let calls = 0;
   const askedAt: number[] = [];
-  const resolved = resolveModel("faux/scripted", {}, Array.from({ length: 80 }, () => (context: TranscriptContext) => {
-    if (/summary that you write now/u.test(userTexts(context).at(-1) ?? "")) { askedAt.push(calls); return fauxStep({ text: "half a summ", stopReason: "length" }); }
-    return ++calls <= 30 ? fauxStep({ toolCalls: [{ name: "bash", arguments: { command: `printf '%0600d' ${calls}` } }] }) : fauxStep({ text: "done" });
+  const resolved = resolveModel("faux/scripted", {}, Array.from({ length: steps * 3 }, () => (context: TranscriptContext) => {
+    if (/summary that you write now/u.test(userTexts(context).at(-1) ?? "")) { askedAt.push(calls); return summary(askedAt.length); }
+    calls++;
+    return reply?.(calls) ?? (calls <= steps ? fauxStep({ toolCalls: [{ name: "bash", arguments: { command: `printf '%0600d' ${calls}` } }] }) : fauxStep({ text: "done" }));
   }));
   const s = session([], {
     model: { ...resolved.model, contextWindow: 8_000, maxTokens: 1_000 }, loadout: appLoadouts().claude,
@@ -262,11 +264,23 @@ test("in one long turn, a summary that failed is asked for again only once the c
   try {
     const outcome = await s.runTurn("a long task");
     assert.equal(outcome.finalText, "done", JSON.stringify(outcome));
-    assert.ok(askedAt.length >= 2, `asked at calls ${askedAt.join(", ")}`);
-    for (const [index, call] of askedAt.entries()) assert.ok(index === 0 || call - askedAt[index - 1]! >= 3, `asked at calls ${askedAt.join(", ")}`);
+    return askedAt;
   } finally {
     await s.close();
   }
+}
+const cutSummary = () => fauxStep({ text: "half a summ", stopReason: "length" });
+const gaps = (at: number[]) => at.slice(1).map((call, index) => call - at[index]!);
+
+test("in one long turn, a summary that failed is asked for again only once the conversation has grown", async () => {
+  const every = await longTurn(30, cutSummary);
+  assert.ok(every.length >= 2 && gaps(every).every((gap) => gap >= 3), `asked at calls ${every.join(", ")}`);
+  // A transient error of the turn's own requests is retried inside the same turn: the wait goes on.
+  const retried = await longTurn(30, cutSummary, (call) => (call === every[0]! + 1 ? fauxStep({ stopReason: "error", errorMessage: "503 overloaded" }) : undefined));
+  assert.ok(gaps(retried).every((gap) => gap >= 3), `asked at calls ${retried.join(", ")}`);
+  // One that succeeds ends it: the next time over the line is compacted at once, as the first was.
+  const recovered = await longTurn(70, (asked) => (asked === 1 ? cutSummary() : fauxStep({ text: "the summary" })));
+  assert.ok(recovered.length >= 3 && recovered[2]! - recovered[1]! <= recovered[0]!, `asked at calls ${recovered.join(", ")}`);
 });
 
 test("an image counts by what it costs, not by its bytes: a large one compacts nothing and reaches the model", async () => {
