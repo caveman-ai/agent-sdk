@@ -192,6 +192,7 @@ export class LocalEnv implements ExecEnv {
   private readonly onBackground: LocalEnvOptions["onBackground"];
   /** Pipes read on for what a finished command left behind; close() closes them, which a process that left its group notices as it logs. */
   private readonly draining = new Set<Readable>();
+  private closed = false;
   private pruneTimer: NodeJS.Timeout | undefined;
   private reaper: ChildProcess | undefined;
   private baseEnv: Record<string, string>;
@@ -352,6 +353,7 @@ export class LocalEnv implements ExecEnv {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     const live = [...this.procs.values()].filter((proc) => !proc.finished);
     for (const proc of live) {
       proc.killed = true;
@@ -520,7 +522,10 @@ export class LocalEnv implements ExecEnv {
         // they are read to their end, unheard: closed, the next line a server logs would end it (SIGPIPE).
         const grace = setTimeout(() => {
           for (const pipe of [child.stdout!, child.stderr!]) {
-            pipe.off("data", onData).resume();
+            pipe.off("data", onData);
+            if (this.closed) pipe.destroy();
+            if (pipe.destroyed) continue; // its other end closed already, or the env did
+            pipe.resume();
             this.draining.add(pipe);
             pipe.once("close", () => this.draining.delete(pipe));
             (pipe as unknown as { unref?: () => void }).unref?.();

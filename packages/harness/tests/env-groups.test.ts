@@ -132,6 +132,18 @@ test("a process that left the command's group logs on while the env is open, and
   } finally {
     if (alive(pid)) process.kill(pid, "SIGKILL");
   }
+
+  // The same when its command still runs as the env closes: its pipes are given up only after that.
+  const running = new LocalEnv({ cwd });
+  const yielded = await running.exec(`${JSON.stringify(process.execPath)} -e '${detached}'; sleep 30`, { yieldMs: 700 });
+  const other = Number(/^\d+$/mu.exec(yielded.output)?.[0]);
+  try {
+    assert.ok(yielded.running && alive(other), yielded.output);
+    await running.close();
+    assert.ok(await until(() => !alive(other), 5_000));
+  } finally {
+    if (alive(other)) process.kill(other, "SIGKILL");
+  }
 });
 
 test("onBackground names what is still at work: a yielded command, a server left behind; nothing for a pipeline or an internal command", async () => {
