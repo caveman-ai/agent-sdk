@@ -136,7 +136,9 @@ test("bash hard timeout kills the process group; close kills background work", a
     const orphan = Number(readFileSync(pidFile, "utf8"));
     await env.close();
     assert.deepEqual(env.liveHandles(), []);
-    assert.throws(() => process.kill(orphan, 0), /ESRCH/u, "a server a command backgrounded dies with the env");
+    const gone = () => { try { process.kill(orphan, 0); return false; } catch { return true; } };
+    for (let i = 0; i < 40 && !gone(); i++) await new Promise((done) => setTimeout(done, 50)); // killed; the OS still has to reap it
+    assert.ok(gone(), "a server a command backgrounded dies with the env");
   } finally {
     await env.close();
   }

@@ -58,6 +58,8 @@ export const ENV_DEFAULTS: Readonly<Record<string, string>> = { PAGER: "cat", GI
 interface Proc {
   id: string;
   child: ChildProcess;
+  command: string;
+  internal: boolean;
   output: CommandOutput;
   startedAt: number;
   exitCode: number | null;
@@ -70,8 +72,17 @@ interface Proc {
   watchStopped: boolean;
 }
 
+/** A command still at work after its call returned: left running at its yield, or finished with processes left behind (`server &`). */
+export interface BackgroundCommand {
+  /** The command's handle; only one left at its yield can be polled, waited on or killed by it. */
+  id: string;
+  command: string;
+}
+
 export interface LocalEnvOptions {
   cwd: string;
+  /** Called with every background command whenever one starts or ends (not on Windows for processes left behind). */
+  onBackground?: (running: BackgroundCommand[]) => void;
   /** Extra variables for every command (win over the allowlisted ones). */
   env?: Record<string, string>;
   /** Keep the scratch directory on close (debugging). */
@@ -170,11 +181,14 @@ export class LocalEnv implements ExecEnv {
   private readonly noShell: string | undefined;
   private readonly procs = new Map<string, Proc>();
   /**
-   * Process groups that are ours: leader alive (false) or leader exited but
-   * members left at the last probe (true). close() kills them all, so a server
+   * Process groups that are ours: leader alive, or leader exited but members
+   * left at the last probe (`orphaned`). close() kills them all, so a server
    * a command backgrounded dies with the run.
    */
-  private readonly groups = new Map<number, boolean>();
+  private readonly groups = new Map<number, { proc: Proc; orphaned: boolean }>();
+  /** What onBackground reports, by handle. */
+  private readonly background = new Map<string, string>();
+  private readonly onBackground: LocalEnvOptions["onBackground"];
   private pruneTimer: NodeJS.Timeout | undefined;
   private reaper: ChildProcess | undefined;
   private baseEnv: Record<string, string>;
@@ -210,6 +224,7 @@ export class LocalEnv implements ExecEnv {
       this.shellNote = undefined;
     }
     this.keepScratch = options.keepScratch === true;
+    this.onBackground = options.onBackground;
     this.guardRoot = options.guardRoot ?? process.pid;
   }
 
@@ -247,9 +262,9 @@ export class LocalEnv implements ExecEnv {
     }
     const proc = this.start(command, options);
     const yieldMs = options.background === true ? 0 : options.yieldMs;
-    if (yieldMs === 0) return this.snapshot(proc);
-    await this.race(proc, yieldMs, options.signal);
+    if (yieldMs !== 0) await this.race(proc, yieldMs, options.signal);
     if (proc.killed) await this.settled(proc); // stopped while the caller waited: say so, not that it still runs
+    if (!proc.finished) this.setBackground(proc, true);
     return this.snapshot(proc);
   }
 
@@ -340,7 +355,7 @@ export class LocalEnv implements ExecEnv {
       this.killGroup(proc);
     }
     const signalled: number[] = [];
-    for (const [group, orphaned] of this.groups) { // none on Windows
+    for (const [group, { orphaned }] of this.groups) { // none on Windows
       if (orphaned && !groupAlive(group)) continue; // emptied since the last probe: the id may not be ours any more
       try {
         process.kill(-group, "SIGKILL");
@@ -350,6 +365,10 @@ export class LocalEnv implements ExecEnv {
       }
     }
     this.groups.clear();
+    if (this.background.size > 0) {
+      this.background.clear();
+      this.onBackground?.([]);
+    }
     if (this.pruneTimer !== undefined) clearInterval(this.pruneTimer);
     this.pruneTimer = undefined;
     if (this.reaper !== undefined) {
@@ -400,11 +419,19 @@ export class LocalEnv implements ExecEnv {
     this.reaper.stdin!.write(`${[...this.groups.keys()].join(" ")}\n`);
   }
 
+  private setBackground(proc: Proc, running: boolean): void {
+    if (proc.internal || this.background.has(proc.id) === running) return;
+    if (running) this.background.set(proc.id, proc.command);
+    else this.background.delete(proc.id);
+    this.onBackground?.([...this.background].map(([id, command]) => ({ id, command })));
+  }
+
   /** The leader of `group` exited: keep the group only while it has members, re-probing until it is empty. */
   private leaderExited(group: number): void {
-    if (!this.groups.has(group)) return;
+    const own = this.groups.get(group);
+    if (own === undefined) return;
     if (groupAlive(group)) {
-      this.groups.set(group, true);
+      own.orphaned = true;
       this.pruneTimer ??= setInterval(() => this.prune(), PRUNE_MS).unref();
       return;
     }
@@ -414,13 +441,15 @@ export class LocalEnv implements ExecEnv {
 
   private prune(): void {
     let changed = false;
-    for (const [group, orphaned] of this.groups) {
-      if (orphaned && !groupAlive(group)) {
-        this.groups.delete(group);
-        changed = true;
-      }
+    for (const [group, { proc, orphaned }] of this.groups) {
+      if (!orphaned) continue;
+      const alive = groupAlive(group);
+      this.setBackground(proc, alive); // at a probe, not as the command exits: the end of a pipeline is no server
+      if (alive) continue;
+      this.groups.delete(group);
+      changed = true;
     }
-    if (![...this.groups.values()].some(Boolean)) {
+    if (![...this.groups.values()].some((own) => own.orphaned)) {
       clearInterval(this.pruneTimer);
       this.pruneTimer = undefined;
     }
@@ -437,14 +466,14 @@ export class LocalEnv implements ExecEnv {
       // POSIX: a process group of its own, signalled as one. Windows: no groups (taskkill ends the tree), no console window.
       ...(this.windows ? { windowsHide: true } : { detached: true }),
     });
-    if (child.pid !== undefined && !this.windows) {
-      this.groups.set(child.pid, false); // before any kill path below can need it
-      this.syncReaper();
-    }
     const proc: Proc = {
-      id: options.internal === true ? `h${++this.nextInternalId}` : `p${++this.nextId}`, child, output: new CommandOutput(),
+      id: options.internal === true ? `h${++this.nextInternalId}` : `p${++this.nextId}`, child, command, internal: options.internal === true, output: new CommandOutput(),
       startedAt: performance.now(), exitCode: null, finished: false, done: Promise.resolve(), timedOut: false, killed: false, watchStopped: false,
     };
+    if (child.pid !== undefined && !this.windows) {
+      this.groups.set(child.pid, { proc, orphaned: false }); // before any kill path below can need it
+      this.syncReaper();
+    }
     if (this.settings.watchStopMs !== undefined) {
       proc.watch = new WatchStop(this.settings.watchStopMs, () => {
         proc.watchStopped = true;
@@ -463,6 +492,7 @@ export class LocalEnv implements ExecEnv {
       const finish = (code: number | null) => {
         if (proc.finished) return;
         proc.finished = true;
+        this.setBackground(proc, false);
         proc.watch?.close();
         if (proc.watchStopped && !proc.timedOut && !proc.killed) {
           proc.output.note(watchStopNote(Math.round(this.settings.watchStopMs! / 1000)));
@@ -559,8 +589,8 @@ export class LocalEnv implements ExecEnv {
     if (proc.finished || group === undefined) return;
     if (this.windows) return killTree(proc.child);
     // Leader alive: the id is ours. Leader gone: only a group probed alive within PRUNE_MS, checked again now.
-    if (this.groups.get(group) === true && !groupAlive(group)) return;
-    if (!this.groups.has(group)) return;
+    const own = this.groups.get(group);
+    if (own === undefined || (own.orphaned && !groupAlive(group))) return;
     try {
       process.kill(-group, "SIGKILL");
     } catch {

@@ -116,3 +116,27 @@ test("a command started with an already-aborted signal is killed at once", async
     await env.close();
   }
 });
+
+test("onBackground names what is still at work: a yielded command, a server left behind; nothing for a pipeline or an internal command", async () => {
+  const seen: string[][] = [];
+  const env = new LocalEnv({ cwd: mkdtempSync(join(tmpdir(), "harness-groups-")), onBackground: (running) => seen.push(running.map((item) => `${item.id} ${item.command}`)) });
+  try {
+    await env.exec("echo a | cat; echo b");
+    await env.exec("sleep 1", { background: true, internal: true });
+    assert.deepEqual(seen, []);
+    const yielded = await env.exec("sleep 30", { yieldMs: 20 });
+    assert.deepEqual(seen.splice(0), [[`${yielded.handle} sleep 30`]]);
+    await env.kill(yielded.handle!);
+    assert.deepEqual(seen.splice(0), [[]]);
+    await env.exec("sleep 2.5 & echo up");
+    assert.ok(await until(() => seen.length === 1, 3_000), "reported once a probe finds it");
+    assert.deepEqual(seen.splice(0), [["p3 sleep 2.5 & echo up"]]);
+    assert.ok(await until(() => seen.length === 1, 5_000), "and once it is gone");
+    assert.deepEqual(seen.splice(0), [[]]);
+    await env.exec("sleep 30", { background: true });
+    seen.length = 0;
+  } finally {
+    await env.close();
+  }
+  assert.deepEqual(seen, [[]], "a closed env runs nothing");
+});
