@@ -302,6 +302,7 @@ class ProgramClock {
   #calls = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
   readonly #expire: () => void;
+  #ended = false;
   expired = false;
 
   constructor(ms: number, expire: () => void) {
@@ -311,6 +312,7 @@ class ProgramClock {
   }
 
   #run(): void {
+    if (this.#ended) return; // a call that settles after its program must not start the clock again
     this.#since = performance.now();
     this.#timer = setTimeout(() => {
       this.expired = true;
@@ -318,9 +320,14 @@ class ProgramClock {
     }, Math.max(0, this.#left));
   }
 
-  stop(): void {
+  #pause(): void {
     if (this.#timer !== undefined) clearTimeout(this.#timer);
     this.#timer = undefined;
+  }
+
+  end(): void {
+    this.#ended = true;
+    this.#pause();
   }
 
   /** The same functions, their calls outside the program's time. */
@@ -329,7 +336,7 @@ class ProgramClock {
       ...tool,
       execute: async (raw: unknown, context: unknown) => {
         if (this.#calls++ === 0 && this.#timer !== undefined) {
-          this.stop();
+          this.#pause();
           this.#left -= performance.now() - this.#since;
         }
         try {
@@ -624,7 +631,7 @@ export function programTool(
         const prelude = `${scripts === undefined ? "" : scriptPrelude(scripts.list())}${handNames.length === 0 ? "" : handsPrelude(handNames)}`;
         result = await sandbox.execute(`${prelude}return await (async () => {\n${params.code}\n})();`, { store: {}, signal: abort.signal });
       } finally {
-        clock.stop();
+        clock.end();
         signal?.removeEventListener("abort", onAbort);
       }
       if (result.ok && result.value !== undefined && result.value !== null) output.push(`${show(result.value)}\n`);
