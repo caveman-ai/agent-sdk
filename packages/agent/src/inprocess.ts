@@ -115,11 +115,21 @@ export interface InProcessRunOptions {
    * a USD turn budget; pass `maxCostUsd` on concurrent calls to partition the shared cap.
    */
   readonly subagentBudgetUsd?: number;
-  /** Maximum recursive subagent nesting depth (default 2). */
+  /**
+   * How many levels of subagents may run (default 1: children do the work themselves, on their model's own tool
+   * surface). At 2 or more, a child that may still call subagents runs on a loadout with the `program` tool.
+   */
   readonly subagentMaxDepth?: number;
   /** Fine-grained compaction controls (`triggerShare`, `maxTokens`, `keepRecentTurns`, `estimator`). */
   readonly compaction?: CompactionOptions;
   readonly onEvent?: (event: SessionEvent) => void;
+}
+
+/** An agent's loadout. Code Mode extensions need the program tool, which `app-gpt` and `app-general` do not have. */
+function loadoutFor(agent: AgentDefinition, model: HarnessModel, extensions: boolean) {
+  const presets = appLoadouts();
+  if (agent.computer && agent.computer !== "none") return extensions ? presets.claude : appLoadoutFor(model);
+  return extensions ? presets.code : presets.general;
 }
 
 interface SubagentLedger {
@@ -340,8 +350,8 @@ function makeSubagentDispatcher(params: {
           `subagent USD cap requires a known price for ${childModel.provider}/${childModel.id}`,
         );
       }
-      const childPresets = appLoadouts();
-      const childLoadout = childDef.computer && childDef.computer !== "none" ? appLoadoutFor(childModel) : childPresets.general;
+      const childNests = params.depth + 1 < params.ledger.maxDepth;
+      const childLoadout = loadoutFor(childDef, childModel, childNests);
       const childSurface = inProcessSurface(childDef);
       const childGate = mergeChildGate(childSurface.gateRules, childDef.gate, params.gate);
       let childOwnObservedUsd = 0;
@@ -354,7 +364,7 @@ function makeSubagentDispatcher(params: {
             maxBudgetUsd: childMaxUsd,
             maxDepth: params.ledger.maxDepth,
           };
-      const childSubagent = childLoadout.tools.program !== undefined
+      const childSubagent = childNests
         ? makeSubagentDispatcher({
             ...params,
             ...(childGate === undefined ? {} : { gate: childGate }),
@@ -508,13 +518,7 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
           ? presets.code
           : options.loadout === "general"
             ? presets.general
-            : options.agent.computer && options.agent.computer !== "none"
-              ? hasCodeExtensions
-                ? presets.claude
-                : appLoadoutFor(model)
-              : hasCodeExtensions
-                ? presets.code
-                : presets.general;
+            : loadoutFor(options.agent, model, hasCodeExtensions);
 
   // Before the env: an agent whose skills cannot be read does not start.
   const surface = inProcessSurface(options.agent);
@@ -563,7 +567,7 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
             spentUsd: 0,
             reservedUsd: 0,
             maxBudgetUsd: options.subagentBudgetUsd,
-            maxDepth: Math.max(1, Math.floor(options.subagentMaxDepth ?? 2)),
+            maxDepth: Math.max(1, Math.floor(options.subagentMaxDepth ?? 1)),
           },
           depth: 0,
         })

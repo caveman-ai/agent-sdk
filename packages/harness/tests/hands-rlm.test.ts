@@ -5,6 +5,8 @@
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -618,5 +620,41 @@ test("built-in runHarness ask() enforces maxCostUsd and resolves per-call model 
     assert.match(capturedToolOut, /"ok":"alt-model-reply"/u, "valid model override with sufficient maxCostUsd succeeded");
   } finally {
     await env.close();
+  }
+});
+
+test("ask() on another provider uses that provider's own key, also when its base URL is overridden", async () => {
+  const keys: (string | undefined)[] = [];
+  const server = createServer((request, response) => {
+    keys.push(request.headers["x-api-key"] as string | undefined);
+    request.resume();
+    response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "stub" } }));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address() as AddressInfo;
+  const saved = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = "anthropic-key";
+  const env = new LocalEnv({ cwd: makeTempDir("harness-ask-key-") });
+  const { claude } = appLoadouts();
+  try {
+    await runHarness({
+      prompt: "ask another provider", model: "faux/main-ask", effort: "high", env,
+      loadout: normalizeLoadout({
+        name: "test-ask-key", surface: "compact", prompt: { sections: ["compact.tools"] },
+        tools: { program: { exposure: "eager", limits: { ask: true } } }, policy: { loop: claude.policy.loop }, wire: { max_retries: 0 },
+      }),
+      modelOptions: { apiKey: "run-key", anthropicBaseUrl: `http://127.0.0.1:${port}` },
+      fauxSteps: [
+        () => fauxStep({ toolCalls: [{ name: "program", arguments: { code: `await ask("hi", { model: "anthropic/claude-haiku-4-5" }).catch(() => undefined);` } }] }),
+        () => fauxStep({ text: "done" }),
+      ],
+    });
+    assert.ok(keys.length > 0, "the call reached the provider's base URL");
+    assert.deepEqual([...new Set(keys)], ["anthropic-key"]);
+  } finally {
+    if (saved === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = saved;
+    await env.close();
+    server.close();
   }
 });

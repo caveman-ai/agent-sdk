@@ -201,14 +201,12 @@ function programAskOf(loadout: Loadout, options: RunOptions, resolved: ReturnTyp
     const slash = requestedModel.indexOf("/");
     const requestedProvider = slash > 0 ? requestedModel.slice(0, slash) : "";
     const modelOpts = options.modelOptions ?? {};
+    // The run's key goes to the run's provider only; another provider reads its own key from its environment variable.
     const sameProvider = requestedProvider === resolved.model.provider;
-    const hasProviderBaseUrl =
-      (requestedProvider === "openai" && modelOpts.openaiBaseUrl !== undefined) ||
-      (requestedProvider === "anthropic" && modelOpts.anthropicBaseUrl !== undefined);
     const safeOpts: ModelOptions = {
       ...(modelOpts.openaiBaseUrl === undefined ? {} : { openaiBaseUrl: modelOpts.openaiBaseUrl }),
       ...(modelOpts.anthropicBaseUrl === undefined ? {} : { anthropicBaseUrl: modelOpts.anthropicBaseUrl }),
-      ...(sameProvider || hasProviderBaseUrl ? {
+      ...(sameProvider ? {
         ...(modelOpts.apiKey === undefined ? {} : { apiKey: modelOpts.apiKey }),
         ...(modelOpts.apiKeyEnv === undefined ? {} : { apiKeyEnv: modelOpts.apiKeyEnv }),
       } : {}),

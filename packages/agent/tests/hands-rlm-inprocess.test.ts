@@ -631,3 +631,33 @@ test("nested child and grandchild share one maxCostUsd allowance instead of spen
   assert.equal(leafCalls, 0, "grandchild must see child's own spend and be rejected when allowance is insufficient");
   assert.match(middleOut, /subagent budget exceeded/u);
 });
+
+test("children run on their model's own surface by default; a raised subagentMaxDepth lets them call subagents", async () => {
+  const leaf = defineAgent({ name: "leaf", instructions: "LEAF_SUBAGENT", computer: "none" });
+  const middle = defineAgent({ name: "middle", instructions: "MIDDLE_SUBAGENT", computer: "none" });
+  const root = defineAgent({ name: "root", instructions: "ROOT_SUBAGENT", computer: "none" });
+  const call = (id: string, code: string) => streamOf(makeAssistantMessage([{ type: "toolCall", id, name: "program", arguments: { code } }], "toolUse"));
+  const run = async (subagentMaxDepth?: number) => {
+    let middleTools: string[] = [];
+    let turns = 0;
+    let middleTurns = 0;
+    let leafCalls = 0;
+    await runInProcess({
+      agent: root, task: "nest", model: fakeModel, subagents: { middle, leaf },
+      ...(subagentMaxDepth === undefined ? {} : { subagentMaxDepth }),
+      stream: (_model: any, context: any) => {
+        const system = context.messages?.[0];
+        const sys = String(system?.content ?? "");
+        if (sys.includes("LEAF_SUBAGENT")) leafCalls++;
+        else if (sys.includes("MIDDLE_SUBAGENT")) {
+          middleTools = (system.toolsAdded ?? []).map((tool: any) => tool.name);
+          if (middleTools.includes("program") && ++middleTurns === 1) return call("tc_middle", `print((await subagent("leaf", "work")).text);`);
+        } else if (++turns === 1) return call("tc_root", `print((await subagent("middle", "work")).text);`);
+        return streamOf(makeAssistantMessage([{ type: "text", text: "done" }], "stop"));
+      },
+    });
+    return { middleTools, leafCalls };
+  };
+  assert.deepEqual(await run(), { middleTools: [], leafCalls: 0 });
+  assert.deepEqual(await run(2), { middleTools: ["program"], leafCalls: 1 });
+});
