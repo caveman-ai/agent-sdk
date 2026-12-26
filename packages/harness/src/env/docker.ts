@@ -33,10 +33,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
-import { ENV_DEFAULTS, keptPrefix, utf8End } from "./local.ts";
+import { ENV_DEFAULTS } from "./local.ts";
+import { CommandOutput } from "./output.ts";
 import type { DirEntry, ExecEnv, ExecOptions, ExecResult, FileStat, ReadRange } from "./types.ts";
 
-const CAPTURE_MAX_BYTES = 32 * 1024 * 1024;
 const PIPE_GRACE_MS = 250;
 /** How long a killed command may take to report its end before it is finished here anyway. */
 const KILL_SETTLE_MS = 2_000;
@@ -124,11 +124,7 @@ interface Proc {
   id: string;
   pid: number;
   client: ChildProcess;
-  kept: Buffer[];
-  keptBytes: number;
-  totalBytes: number;
-  cursor: number;
-  truncated: boolean;
+  output: CommandOutput;
   startedAt: number;
   exitCode: number | null;
   finished: boolean;
@@ -444,7 +440,7 @@ export class DockerEnv implements ExecEnv {
     this.startReaper();
     const client = spawn(this.docker, argv, { stdio: ["ignore", "pipe", "pipe"], env: process.env });
     const proc: Proc = {
-      id, pid: 0, client, kept: [], keptBytes: 0, totalBytes: 0, cursor: 0, truncated: false,
+      id, pid: 0, client, output: new CommandOutput(),
       startedAt: performance.now(), exitCode: null, finished: false, done: new Promise<void>((done) => (settle = done)), settle: () => settle(),
       timedOut: false, killed: false, timers: [], started: new Promise<boolean>((done) => (onStarted = done)), onStarted: (ok) => onStarted(ok),
       ...(options.onOutput === undefined ? {} : { onOutput: options.onOutput }),
@@ -545,20 +541,15 @@ export class DockerEnv implements ExecEnv {
 
   /** A harness line in the command's output, on a line of its own. */
   private note(proc: Proc, text: string): void {
-    const last = proc.kept.length === 0 ? undefined : proc.kept[proc.kept.length - 1]!.at(-1);
-    this.record(proc, Buffer.from(`${last === undefined || last === 0x0a ? "" : "\n"}[harness: ${text}]\n`));
+    if (proc.finished) return;
+    const line = proc.output.note(`[harness: ${text}]`);
+    proc.onOutput?.(line);
   }
 
   private record(proc: Proc, chunk: Buffer): void {
     if (chunk.length === 0 || proc.finished) return;
-    proc.totalBytes += chunk.length;
-    const keep = proc.truncated ? 0 : keptPrefix(chunk, CAPTURE_MAX_BYTES - proc.keptBytes);
-    if (keep > 0) {
-      proc.kept.push(keep === chunk.length ? chunk : chunk.subarray(0, keep));
-      proc.keptBytes += keep;
-    }
-    if (keep < chunk.length) proc.truncated = true;
-    proc.onOutput?.(chunk.toString("utf8"));
+    const text = proc.output.push(chunk);
+    if (text !== "") proc.onOutput?.(text);
   }
 
   private finish(proc: Proc, code: number | null): void {
@@ -630,13 +621,12 @@ export class DockerEnv implements ExecEnv {
   }
 
   private async race(proc: Proc, ms: number | undefined, signal?: AbortSignal): Promise<void> {
-    if (proc.finished) return;
+    if (proc.finished || signal?.aborted === true) return;
     const waits: Promise<unknown>[] = [proc.done];
     let timer: NodeJS.Timeout | undefined;
     let onAbort: (() => void) | undefined;
     if (ms !== undefined) waits.push(new Promise((done) => (timer = setTimeout(done, Math.max(0, ms)))));
     if (signal !== undefined) {
-      if (signal.aborted) return;
       waits.push(new Promise<void>((done) => signal.addEventListener("abort", onAbort = () => done(), { once: true })));
     }
     try {
@@ -648,18 +638,12 @@ export class DockerEnv implements ExecEnv {
   }
 
   private snapshot(proc: Proc): ExecResult {
-    const all = proc.kept.length === 1 ? proc.kept[0]! : Buffer.concat(proc.kept);
-    if (proc.kept.length > 1) proc.kept = [all];
-    const end = proc.finished ? all.length : utf8End(all);
-    const output = all.subarray(proc.cursor, end).toString("utf8");
-    proc.cursor = Math.max(proc.cursor, end);
     if (proc.finished) this.procs.delete(proc.id);
     return {
       exitCode: proc.exitCode,
-      output,
-      truncated: proc.truncated,
+      ...proc.output.take(proc.finished),
       durationMs: Math.round(performance.now() - proc.startedAt),
-      totalBytes: proc.totalBytes,
+      totalBytes: proc.output.totalBytes,
       running: !proc.finished,
       ...(proc.finished ? {} : { handle: proc.id }),
       ...(proc.timedOut ? { timedOut: true } : {}),
@@ -669,7 +653,7 @@ export class DockerEnv implements ExecEnv {
 
   private proc(handle: string): Proc {
     const proc = this.procs.get(handle);
-    if (proc === undefined) throw new Error(`no background process ${JSON.stringify(handle)} (it finished and its output was returned, or it never existed)`);
+    if (proc === undefined) throw new Error(`no background process ${JSON.stringify(handle)} (it ended and its output was returned, or the session that started it closed and ended it)`);
     return proc;
   }
 }

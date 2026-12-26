@@ -41,7 +41,7 @@ export interface ExecResult {
   exitCode: number | null;
   /** Combined output: everything for a finished command, or the new output since the last view of a handle. */
   output: string;
-  /** Captured output hit the env's capture ceiling; later bytes were counted, not kept. */
+  /** More was written since the last view than the env holds: its oldest bytes were counted, not kept. */
   truncated: boolean;
   durationMs: number;
   /** Total bytes the command has written so far. */

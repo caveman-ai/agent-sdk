@@ -116,3 +116,65 @@ test("a command started with an already-aborted signal is killed at once", async
     await env.close();
   }
 });
+
+test("a process that left the command's group logs on while the env is open, and ends as it logs once the env is closed", async () => {
+  const cwd = workdir();
+  const env = new LocalEnv({ cwd });
+  const detached = `const { spawn } = require("node:child_process"); const child = spawn("/bin/sh", ["-c", "while :; do echo line; sleep 0.1; done"], { detached: true, stdio: ["ignore", "inherit", "inherit"] }); console.log(child.pid); child.unref();`;
+  const run = await env.exec(`${JSON.stringify(process.execPath)} -e '${detached}'`);
+  const pid = Number(/^\d+$/mu.exec(run.output)?.[0]); // the child's own lines may come first
+  assert.ok(pid > 0, run.output);
+  try {
+    await new Promise((done) => setTimeout(done, 700));
+    assert.ok(alive(pid), "its log is read");
+    await env.close();
+    assert.ok(await until(() => !alive(pid), 5_000), "nobody reads it any more");
+  } finally {
+    if (alive(pid)) process.kill(pid, "SIGKILL");
+  }
+
+  // The same when its command still runs as the env closes: its pipes are given up only after that.
+  const running = new LocalEnv({ cwd });
+  const yielded = await running.exec(`${JSON.stringify(process.execPath)} -e '${detached}'; sleep 30`, { yieldMs: 700 });
+  const other = Number(/^\d+$/mu.exec(yielded.output)?.[0]);
+  try {
+    assert.ok(yielded.running && alive(other), yielded.output);
+    await running.close();
+    assert.ok(await until(() => !alive(other), 5_000));
+  } finally {
+    if (alive(other)) process.kill(other, "SIGKILL");
+  }
+});
+
+test("onBackground names what is still at work: a yielded command, a server left behind; nothing for a pipeline or an internal command", async () => {
+  const seen: string[][] = [];
+  const env = new LocalEnv({ cwd: mkdtempSync(join(tmpdir(), "harness-groups-")), onBackground: (running) => seen.push(running.map((item) => `${item.id} ${item.command}`)) });
+  try {
+    await env.exec("echo a | cat; echo b");
+    await env.exec("sleep 1", { background: true, internal: true });
+    assert.deepEqual(seen, []);
+    const yielded = await env.exec("sleep 30", { yieldMs: 20 });
+    assert.deepEqual(seen.splice(0), [[`${yielded.handle} sleep 30`]]);
+    await env.kill(yielded.handle!);
+    assert.deepEqual(seen.splice(0), [[]]);
+    await env.exec("sleep 2.5 & echo up");
+    assert.ok(await until(() => seen.length === 1, 3_000), "reported once a probe finds it");
+    assert.deepEqual(seen.splice(0), [["p3 sleep 2.5 & echo up"]]);
+    assert.ok(await until(() => seen.length === 1, 5_000), "and once it is gone");
+    assert.deepEqual(seen.splice(0), [[]]);
+    // A command left at its yield whose shell then ends with a server behind it: one entry, no gap.
+    const starting = await env.exec("sleep 0.3; sleep 2.5 & echo up", { yieldMs: 20 });
+    assert.equal((await env.wait(starting.handle!, 5_000)).running, false);
+    assert.deepEqual(seen.splice(0), [["p4 sleep 0.3; sleep 2.5 & echo up"]]);
+    assert.ok(await until(() => seen.length === 1, 5_000));
+    assert.deepEqual(seen.splice(0), [[]]);
+    await env.exec("sleep 30", { background: true });
+    seen.length = 0;
+  } finally {
+    await env.close();
+  }
+  assert.deepEqual(seen, [[]], "a closed env runs nothing");
+  // A command whose call returns only once the env has closed is not listed after that.
+  await env.exec("sleep 0.2", { background: true });
+  assert.deepEqual(seen, [[]]);
+});

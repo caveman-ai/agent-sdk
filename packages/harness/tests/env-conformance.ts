@@ -100,6 +100,16 @@ export function execEnvConformance(label: string, makeEnv: () => Promise<ExecEnv
     assert.equal(first.output + rest.output, "é\n");
   });
 
+  withEnv("a server the command left behind keeps running when it logs", async (env) => {
+    const run = await env.exec("(n=0; while [ $n -lt 100 ]; do n=$((n+1)); echo line $n; echo $n > beat; sleep 0.1; done) & echo started");
+    assert.equal(run.running, false);
+    const beat = async () => Number(Buffer.from(await env.readFile("beat")).toString());
+    await new Promise((done) => setTimeout(done, 700));
+    const first = await beat();
+    await new Promise((done) => setTimeout(done, 700));
+    assert.ok((await beat()) > first, `stopped at line ${first}`);
+  });
+
   withEnv("a child the command backgrounded does not hold it open; close kills it", async (env) => {
     const started = Date.now();
     const run = await env.exec("sleep 30 & echo $! > bg.pid; echo hi");
@@ -145,12 +155,13 @@ export function execEnvConformance(label: string, makeEnv: () => Promise<ExecEnv
     assert.deepEqual([...(await env.readFile("batch/0/f0.bin", { offset: 250, length: 10 }))], [250, 251, 252, 253, 254, 255]);
   });
 
-  withEnv("output past the 32 MiB capture ceiling is counted, not kept", async (env) => {
+  withEnv("past 32 MiB of unseen output the newest is kept: the end of a command is always there", async (env) => {
     const ceiling = 32 * 1024 * 1024;
-    const run = await env.exec(`head -c ${ceiling + 1000} /dev/zero | tr '\\0' a`, { timeoutMs: 60_000 });
+    const run = await env.exec(`head -c ${ceiling + 996} /dev/zero | tr '\\0' a; printf 'end\\n'`, { timeoutMs: 60_000 });
     assert.equal(run.exitCode, 0);
     assert.equal(run.truncated, true);
     assert.equal(run.totalBytes, ceiling + 1000);
     assert.equal(run.output.length, ceiling);
+    assert.equal(run.output.slice(-6), "aaend\n");
   });
 }

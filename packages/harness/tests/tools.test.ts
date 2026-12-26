@@ -17,10 +17,10 @@ function setup(patch: (loadout: Record<string, any>) => void = () => {}) {
   const raw = structuredClone(BUILTIN_LOADOUTS["compact-v0"]) as Record<string, any>;
   patch(raw);
   const tools = Object.fromEntries(compactTools({ env, loadout: normalizeLoadout(raw), images: true }).map((tool) => [tool.name, tool]));
-  const call = async (name: string, args: Record<string, unknown>) => {
+  const call = async (name: string, args: Record<string, unknown>, signal?: AbortSignal) => {
     const tool = tools[name]!;
     const prepared = tool.prepareArguments ? tool.prepareArguments(args) : args;
-    const result = await tool.execute("t", prepared as never);
+    const result = await tool.execute("t", prepared as never, signal);
     return { text: result.content.map((part) => (part.type === "text" ? part.text : `[${part.type}]`)).join(""), details: result.details, result };
   };
   return { dir, env, call };
@@ -109,6 +109,41 @@ test("bash yields on timeout: the command keeps running and wait resumes it", as
   }
 });
 
+test("a log whose start was dropped is never called the full output, in this view or a later one", async () => {
+  const { env, call } = setup();
+  try {
+    const views = [
+      { exitCode: null, output: "a\n".repeat(60_000), truncated: true, durationMs: 1, totalBytes: 1, running: true, handle: "p1" },
+      { exitCode: 0, output: "b\n".repeat(60_000), truncated: false, durationMs: 1, totalBytes: 1, running: false },
+    ];
+    env.exec = async () => views[0]!;
+    env.wait = async () => views[1]!;
+    const first = (await call("bash", { command: "x" })).text;
+    const last = (await call("wait", { handle: "p1" })).text;
+    for (const text of [first, last]) {
+      assert.match(text, /; its newest output: \S+\.log \.\.\.\]/u);
+      assert.doesNotMatch(text, /full output/u);
+    }
+  } finally {
+    await env.close();
+  }
+});
+
+test("a stop ends the command its call waits for, not one an earlier call left running", async () => {
+  const { env, call } = setup();
+  try {
+    const stop = new AbortController();
+    const server = await call("bash", { command: "sleep 30", timeout: 0.1 }, stop.signal);
+    const waiting = call("bash", { command: "sleep 30" }, stop.signal);
+    setTimeout(() => stop.abort(new Error("stopped")), 100);
+    assert.match((await waiting).text, /Command killed\./u);
+    assert.deepEqual(env.liveHandles(), [server.details.handle], "the server outlives the stop");
+    assert.match((await call("bash", { command: "sleep 30" }, stop.signal)).text, /Command killed\./u, "nothing starts after it");
+  } finally {
+    await env.close();
+  }
+});
+
 test("bash hard timeout kills the process group; close kills background work", async () => {
   const { env, call } = setup((loadout) => { loadout.tools.bash.limits.hard_timeout_s = 0.3; });
   try {
@@ -121,7 +156,9 @@ test("bash hard timeout kills the process group; close kills background work", a
     const orphan = Number(readFileSync(pidFile, "utf8"));
     await env.close();
     assert.deepEqual(env.liveHandles(), []);
-    assert.throws(() => process.kill(orphan, 0), /ESRCH/u, "a server a command backgrounded dies with the env");
+    const gone = () => { try { process.kill(orphan, 0); return false; } catch { return true; } };
+    for (let i = 0; i < 40 && !gone(); i++) await new Promise((done) => setTimeout(done, 50)); // killed; the OS still has to reap it
+    assert.ok(gone(), "a server a command backgrounded dies with the env");
   } finally {
     await env.close();
   }

@@ -12,6 +12,7 @@ import { DEFAULT_PROGRAM_LIMITS, programTool, type ProgramAsk, type ProgramExtra
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { Type, type TSchema } from "typebox";
+import { newestText } from "../env/output.ts";
 import type { ExecEnv, ExecResult } from "../env/types.ts";
 import type { Loadout, ToolConfig } from "../loadout.ts";
 import { LoadoutError } from "../loadout.ts";
@@ -125,8 +126,8 @@ type Builder = (config: ToolConfig, context: ToolBuildContext, shared: Shared) =
 const define = <S extends TSchema>(tool: AgentTool<S, ToolDetails>): AnyTool => tool as unknown as AnyTool;
 
 interface Shared {
-  /** Full output seen so far per background handle, for spill files. */
-  seen: Map<string, string>;
+  /** Output seen so far per background handle, for spill files, and whether its start was dropped. */
+  seen: Map<string, { text: string; dropped: boolean }>;
   /** The command behind each background handle, for result shaping when a wait sees it finish. */
   commands: Map<string, string>;
   spillCount: number;
@@ -152,8 +153,12 @@ function sharedState(context: ToolBuildContext): Shared {
       }
     },
     async commandText(run, key, waitedS, command) {
-      const full = (shared.seen.get(key) ?? "") + run.output;
-      if (run.running) shared.seen.set(key, full);
+      const before = shared.seen.get(key);
+      const gathered = (before?.text ?? "") + run.output;
+      const full = newestText(gathered);
+      const dropped = run.truncated || before?.dropped === true || full.length < gathered.length;
+      const log = dropped ? "its newest output" : "full output";
+      if (run.running) shared.seen.set(key, { text: full, dropped });
       else shared.seen.delete(key);
       let spillPath: string | undefined;
       let output = run.output;
@@ -168,17 +173,17 @@ function sharedState(context: ToolBuildContext): Shared {
         }
       }
       const capped = capHeadTail(output, loadout.limits.output_cap_lines, loadout.limits.output_cap_bytes, (lines, bytes) =>
-        `[... ${lines > 0 ? `${lines} lines, ` : ""}${bytes} bytes omitted${spillPath === undefined ? "" : `; full output: ${spillPath}`} ...]`);
+        `[... ${lines > 0 ? `${lines} lines, ` : ""}${bytes} bytes omitted${spillPath === undefined ? "" : `; ${log}: ${spillPath}`} ...]`);
       let body = capped.text;
       if ((capped.truncated || run.truncated) && shaped === undefined) {
         spillPath = await shared.spill(key.startsWith("p") ? key : `out-${++shared.spillCount}`, full);
         if (spillPath !== undefined) {
           body = capHeadTail(run.output, loadout.limits.output_cap_lines, loadout.limits.output_cap_bytes, (lines, bytes) =>
-            `[... ${lines > 0 ? `${lines} lines, ` : ""}${bytes} bytes omitted; full output: ${spillPath} ...]`).text;
+            `[... ${lines > 0 ? `${lines} lines, ` : ""}${bytes} bytes omitted; ${log}: ${spillPath} ...]`).text;
         }
       }
       const parts = [body.trim() === "" ? "(no output)" : body.replace(/\n$/u, "")];
-      if (run.truncated) parts.push("[Output beyond the capture limit was dropped.]");
+      if (run.truncated) parts.push("[Earlier output past the capture limit was dropped.]");
       if (run.running) {
         parts.push(`[Still running after ${waitedS}s as process ${run.handle}. Call wait with handle "${run.handle}" for more output, or with kill: true to stop it.]`);
       } else if (run.timedOut === true) {
@@ -373,15 +378,22 @@ const bashTool: Builder = (config, { env }, shared) => {
             flushTimer = setTimeout(flushStream, 40);
           }
         };
+      // Our own switch, not the turn's signal: the env listens to it for the command's whole life, and a command left
+      // running in the background is no longer this call's, so a later stop of the turn does not end it.
+      const cancel = new AbortController();
+      const onAbort = () => cancel.abort(signal?.reason);
+      if (signal?.aborted === true) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
       let run: ExecResult;
       try {
         run = await env.exec(params.command, {
           yieldMs: Math.round(yieldS * 1000),
           timeoutMs: limits.hard_timeout_s * 1000,
-          ...(signal === undefined ? {} : { signal }),
+          signal: cancel.signal,
           ...(onOutput === undefined ? {} : { onOutput }),
         });
       } finally {
+        signal?.removeEventListener("abort", onAbort);
         flushStream();
       }
       const key = run.running ? run.handle! : "out";

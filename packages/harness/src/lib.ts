@@ -25,7 +25,8 @@ export { createCloudGateProvider, createGateHook, createMemoryGateProvider } fro
 export type { CloudGateProviderOptions, GateConfig, GateDecision, GateProvider, GateRequest, GateRisk, GateRule, GateStatus, GateTerminalStatus } from "./gate.ts";
 export { APP_CLAUDE_LOADOUT, APP_CODE_LOADOUT, APP_GENERAL_LOADOUT, APP_GPT_LOADOUT, appLoadoutFor, appLoadouts, usesExecSurface } from "./app-loadouts.ts";
 export { normalizeLoadout, loadoutHash, type Loadout } from "./loadout.ts";
-export { LocalEnv, type LocalEnvOptions } from "./env/local.ts";
+export { LocalEnv, type BackgroundCommand, type LocalEnvOptions } from "./env/local.ts";
+export { CommandOutput } from "./env/output.ts";
 /** An isolated git worktree ExecEnv with non-destructive checkpoints and deterministic rollback. */
 export { WorktreeEnv, type WorktreeCheckpoint, type WorktreeEnvOptions } from "./env/worktree.ts";
 /** A running container through `docker exec` (benchmarks: the connector suite's no-network task containers). */
