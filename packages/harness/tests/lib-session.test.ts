@@ -370,6 +370,77 @@ test("a failed or stopped compact() leaves the conversation as it was; a transie
   }
 });
 
+for (const [budgets, reason, betweenTurns] of [[{ tokens: 1 }, "budget_tokens", false], [{ usd: 0.000001 }, "budget_usd", true]] as const) {
+  test(`compaction that reaches ${reason} stops before the next request`, async () => {
+    const seen: string[][] = [];
+    const model = resolveModel("faux/scripted", {}, []).model;
+    const s = session(["first answer", "summary", "resumed"].map((text) => (context) => {
+      seen.push(userTexts(context));
+      return fauxStep({ text });
+    }), {
+      model: { ...model, contextWindow: 1000, maxTokens: 100 },
+      loadout: appLoadouts().general,
+      compactAt: betweenTurns ? 0.01 : 0.45,
+    });
+    try {
+      await s.runTurn("first");
+      const next = betweenTurns ? "second" : "x".repeat(2400);
+      const outcome = await s.runTurn(next, { budgets });
+      assert.deepEqual([outcome.status, outcome.stopReason, outcome.finalText], ["stopped", reason, ""]);
+      assert.equal(outcome.usage.requests, 1);
+      assert.equal(seen.length, 2);
+      assert.match(seen[1]!.at(-1)!, /summary that you write now/u);
+      assert.deepEqual(s.messages.map((message) => message.role), betweenTurns ? ["user", "user"] : ["user"]);
+      const resumed = await s.runTurn("continue");
+      assert.equal(resumed.finalText, "resumed");
+      assert.ok(isCompactionSummary(seen[2]![0]!));
+      assert.deepEqual(seen[2]!.slice(1), betweenTurns ? [next, "continue"] : ["continue"]);
+    } finally {
+      await s.close();
+    }
+  });
+}
+
+test("a budget stop after a tool preserves the current turn's answer and pauses summary pings", async (t) => {
+  const resolved = resolveModel("faux/scripted", {}, [
+    fauxStep({ text: "partial answer", toolCalls: [{ name: "lookup_contact", arguments: { name: "Ada" } }] }),
+    fauxStep({ text: "summary" }),
+  ]);
+  const base = appLoadouts().general;
+  let calls = 0;
+  let streamed = 0;
+  let pings = 0;
+  const s = session([], {
+    model: { ...resolved.model, api: "anthropic-messages" },
+    loadout: { ...base, wire: { ...base.wire, anthropic: { keepalive_s: 270, keepalive_max: 1 } } },
+    tools: [{ ...lookupTool([]), execute: async () => ({ content: [{ type: "text", text: "x".repeat(8000) }], details: {} }) }],
+    compactAt: 1e-6,
+    fetch: async (_input, init) => {
+      if (JSON.parse(String(init?.body)).stream) streamed++;
+      else pings++;
+      return new Response("{}");
+    },
+    stream: async (_model, context, options) => {
+      const stream = resolved.models.streamSimple(resolved.model, context, { ...options, apiKey: "faux" });
+      if (++calls === 2) {
+        // Finish the faux stream's timers before simulating the cached request and advancing the idle clock.
+        await stream.result();
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        await options?.fetch?.("https://example.invalid/v1/messages", { method: "POST", body: JSON.stringify({ stream: true }) });
+      }
+      return stream;
+    },
+  });
+  try {
+    const outcome = await s.runTurn("look up Ada", { budgets: { tokens: 1000 } });
+    assert.equal(outcome.stopReason, "budget_tokens");
+    t.mock.timers.tick(270_000);
+    assert.deepEqual([calls, streamed, pings, outcome.finalText], [2, 1, 0, "partial answer"]);
+  } finally {
+    await s.close();
+  }
+});
+
 test("a summary cut at its output limit is no summary, and a spent budget is not spent again on a retry", async () => {
   const cut = session([() => fauxStep({ text: "one" }), () => fauxStep({ text: "half a summ", stopReason: "length" })]);
   try {
@@ -388,7 +459,7 @@ test("a summary cut at its output limit is no summary, and a spent budget is not
   try {
     await capped.runTurn("first task");
     await capped.runTurn("second task", { budgets: { tokens: 1 }, onEvent: (event) => events.push(event) });
-    assert.equal(calls <= 3, true, `${calls} requests`);
+    assert.equal(calls, 2);
     assert.equal(events.filter((event) => event.type === "side_usage" && event.kind === "compaction").length <= 1, true);
   } finally {
     await capped.close();
