@@ -132,6 +132,44 @@ function loadoutFor(agent: AgentDefinition, model: HarnessModel, extensions: boo
   return extensions ? presets.code : presets.general;
 }
 
+/** The built-in tools that do the same work on the other surface. */
+const EQUIVALENT_TOOLS: Readonly<Record<string, readonly string[]>> = {
+  apply_patch: ["edit", "write"],
+  edit: ["apply_patch"],
+  write: ["apply_patch"],
+  bash: ["exec_command", "write_stdin"],
+  exec_command: ["bash"],
+  write_stdin: ["bash"],
+  exec: ["program", "bash", "edit", "write"],
+  program: ["exec"],
+};
+
+const namesTool = (rule: GateRule, tool: string): boolean => {
+  if (typeof rule.tool === "string") return rule.tool === tool;
+  rule.tool.lastIndex = 0;
+  return rule.tool.test(tool);
+};
+
+/**
+ * A gate on the surface the agent runs on. A rule that names a built-in tool this loadout does not have also covers the
+ * tools that do its work here, right after the rule itself. Their arguments differ, so its `when` and its summary
+ * function do not carry over: such a call always asks.
+ */
+function gateOn(loadout: { readonly tools: Readonly<Record<string, unknown>> }, gate: GateConfig | undefined): GateConfig | undefined {
+  if (gate?.rules === undefined) return gate;
+  const rules = gate.rules.flatMap((rule): GateRule[] => {
+    const elsewhere = Object.keys(EQUIVALENT_TOOLS).filter((tool) => !(tool in loadout.tools) && namesTool(rule, tool));
+    const here = new Set(elsewhere.flatMap((tool) => EQUIVALENT_TOOLS[tool]!).filter((tool) => tool in loadout.tools && !namesTool(rule, tool)));
+    return [rule, ...[...here].map((tool): GateRule => ({
+      tool,
+      ...(rule.action === undefined ? {} : { action: rule.action }),
+      ...(rule.risk === undefined ? {} : { risk: rule.risk }),
+      ...(typeof rule.summary === "string" ? { summary: rule.summary } : {}),
+    }))];
+  });
+  return { ...gate, rules };
+}
+
 interface SubagentLedger {
   spentUsd: number;
   reservedUsd: number;
@@ -394,7 +432,7 @@ function makeSubagentDispatcher(params: {
         stream: gatedChildStream,
         instructions: childSurface.instructions,
         tools: childSurface.tools,
-        ...(childGate === undefined ? {} : { gate: childGate }),
+        ...(childGate === undefined ? {} : { gate: gateOn(childLoadout, childGate)! }),
         ...(childSubagent === undefined ? {} : { subagent: childSubagent }),
         ...(params.compaction === undefined ? {} : { compaction: params.compaction }),
       });
@@ -582,7 +620,7 @@ export async function runInProcess(options: InProcessRunOptions): Promise<InProc
       stream,
       instructions: surface.instructions,
       tools: surface.tools,
-      ...(gate === undefined ? {} : { gate }),
+      ...(gate === undefined ? {} : { gate: gateOn(loadout, gate)! }),
       ...(options.hands === undefined ? {} : { hands: options.hands }),
       ...(options.programAsk === undefined ? {} : { programAsk: options.programAsk }),
       ...(subagentFn === undefined ? {} : { subagent: subagentFn }),

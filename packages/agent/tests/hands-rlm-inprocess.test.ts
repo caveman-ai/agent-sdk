@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,6 +10,7 @@ import {
   runInProcess,
   tool,
 } from "../src/index.ts";
+import type { GateRule } from "../src/harness.ts";
 import { resolveSubagentModel } from "../src/inprocess.ts";
 
 const fakeModel = {
@@ -660,4 +661,42 @@ test("children run on their model's own surface by default; a raised subagentMax
   };
   assert.deepEqual(await run(), { middleTools: [], leafCalls: 0 });
   assert.deepEqual(await run(2), { middleTools: ["program"], leafCalls: 1 });
+});
+
+test("a Gate rule for one surface's tool holds where another surface does its work", async () => {
+  const gpt = { ...fakeModel, id: "gpt-5.4", name: "GPT 5.4", api: "openai-responses", provider: "openai", baseUrl: "https://api.openai.com/v1" };
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "agent-sdk-gate-surface-")));
+  const coder = (rule: GateRule) => defineAgent({ name: "coder", instructions: "CODER_AGENT", computer: "full", gate: { rules: [rule] } });
+  const root = defineAgent({ name: "root", instructions: "ROOT_AGENT", computer: "none" });
+  const calls = [
+    { id: "tc_write", name: "write", arguments: { path: "out.txt", content: "x" } },
+    { id: "tc_bash", name: "bash", arguments: { command: "echo hi" } },
+  ];
+  const run = async (rule: GateRule, nested: boolean) => {
+    const asked: string[] = [];
+    const agent = coder(rule);
+    const turns = { root: 0, coder: 0 };
+    await runInProcess({
+      agent: nested ? root : agent, task: "edit", cwd: dir, model: gpt,
+      subagents: { coder: agent }, ...(nested ? { subagentMaxDepth: 2 } : {}),
+      gateProvider: { requestApproval: async (request) => { asked.push(request.tool); return { gateId: request.gateId, status: "denied" }; } },
+      stream: (_model: any, context: any) => {
+        const who = String(context.messages?.[0]?.content ?? "").includes("CODER_AGENT") ? "coder" : "root";
+        const first = ++turns[who] === 1;
+        if (first && who === "coder") return streamOf(makeAssistantMessage(calls.map((call) => ({ type: "toolCall", ...call })), "toolUse"));
+        if (first) return streamOf(makeAssistantMessage([{ type: "toolCall", id: "tc_root", name: "program", arguments: { code: `await subagent("coder", "edit");` } }], "toolUse"));
+        return streamOf(makeAssistantMessage([{ type: "text", text: "done" }], "stop"));
+      },
+    });
+    return asked;
+  };
+  for (const nested of [false, true]) {
+    assert.deepEqual(await run({ tool: "apply_patch" }, nested), ["write"]);
+    assert.deepEqual(await run({ tool: "exec_command", when: () => false }, nested), ["bash"], "a condition on other arguments does not carry over");
+    assert.deepEqual(await run({ tool: /^apply_/u }, nested), ["write"]);
+    assert.deepEqual(await run({ tool: "exec" }, nested), ["write", "bash"]);
+    assert.deepEqual(await run({ tool: "bash" }, nested), ["bash"]);
+    assert.deepEqual(await run({ tool: "edit" }, nested), [], "a tool this surface has is matched by its own name only");
+  }
+  assert.equal(existsSync(join(dir, "out.txt")), true, "the ungated write ran");
 });
