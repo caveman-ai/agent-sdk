@@ -118,7 +118,24 @@ test("an edit keeps every line ending it does not touch, and writes new lines wi
   assert.equal(apply("a\r\nb\r\n", "a", "x\ny"), "x\r\ny\r\nb\r\n", "else the file's first");
   assert.equal(apply("one", "one", "one\ntwo"), "one\ntwo");
   assert.equal(apply("a  \r\nb\nc\n", "a\nb\n", "A\nB\n", true), "A\r\nB\nc\n", "a match after normalization too");
+  assert.equal(apply("a\r\nb\nc\r\nd\n", "a\nb\nc\nd\n", "a\nB\nc\nd\n"), "a\r\nB\nc\r\nd\n", "the unchanged lines an edit quotes keep theirs");
+  assert.equal(apply("a\r\nb\nc\r\n", "a\nb\nc", "a\nb\nX\nc"), "a\r\nb\nX\nc\r\n", "an insertion takes the ending of the line before");
+  assert.equal(apply("a\nb\r\nc\n", "a\nb\nc", "a\nc"), "a\nc\n", "a deletion takes nothing else");
+  assert.equal(apply("\nx", "\nx", "y"), "y");
+  assert.equal(applyEdits("a\r\nb\nc\n", [{ oldText: "a\nb", newText: "a\nb" }, { oldText: "c", newText: "C" }], "f").text, "a\r\nb\nC\n", "an edit that changes nothing beside one that does");
   assert.throws(() => apply("a\r\nb\r\n", "a\nb", "a\r\nb"), /No changes made/u);
+  // Whatever is replaced, the text is the plain replacement with some line endings kept.
+  let seed = 7;
+  const random = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const lines = (count: number) => Array.from({ length: count }, () => "ab".repeat(random(3)) + (random(4) === 0 ? "z" : "") + "\n").join("");
+  for (let round = 0; round < 3000; round++) {
+    const [before, old, after, next] = [`<${lines(random(3))}`, `[${lines(random(5))}]`, `${lines(random(3))}>`, lines(random(5))];
+    const mixed = `${before}${old}${after}`.replace(/\n/gu, () => (random(2) === 0 ? "\n" : "\r\n"));
+    const replacement = random(2) === 0 ? next : old.replace(/z/u, "Q");
+    if (replacement === old) continue;
+    const result = apply(mixed, old, replacement);
+    assert.equal(result.replace(/\r\n/gu, "\n"), `${before}${replacement}${after}`);
+  }
   const text = Array.from({ length: 500 }, (_, index) => `line ${index}${index % 3 ? "\n" : "\r\n"}`).join("");
   assert.equal(apply(text, "line 400\n", "LINE\n"), text.replace("line 400\n", "LINE\n"));
 });

@@ -5,12 +5,16 @@
 import { realpath } from "node:fs/promises";
 import type { ExecEnv } from "../env/types.ts";
 
-/** The last holder of each file, by env and path. For the process: a subagent has an env of its own on the same files. */
+/**
+ * The last holder of each file, by path. For the process: a subagent has an env of its own on the same files, and a
+ * sandbox takes its id only with its first call. The same path in two containers takes turns too, which costs nothing.
+ */
 const holders = new Map<string, Promise<void>>();
 
+/** This host's links are resolved; in a container that would cost each edit a round trip, so two names of one file there do not wait on each other. */
 const keyOf = async (env: ExecEnv, path: string): Promise<string> => {
   const resolved = env.resolvePath(path);
-  return `${env.id}\0${env.id === "local" ? await realpath(resolved).catch(() => resolved) : resolved}`;
+  return env.id === "local" ? await realpath(resolved).catch(() => resolved) : resolved;
 };
 
 async function hold<T>(key: string, work: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {

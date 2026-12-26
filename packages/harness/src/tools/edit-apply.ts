@@ -73,6 +73,19 @@ function diskOffsets(body: string): (offset: number) => number {
   };
 }
 
+/** How much of a replaced text's two ends are whole lines the replacement leaves as they are: those keep their own line endings. */
+function keptLines(old: string, replacement: string): { head: number; tail: number } {
+  if (old === replacement) return { head: old.length, tail: 0 };
+  const shorter = Math.min(old.length, replacement.length);
+  let same = 0;
+  while (same < shorter && old[same] === replacement[same]) same++;
+  const head = same === 0 ? 0 : old.lastIndexOf("\n", same - 1) + 1;
+  let tail = 0;
+  while (tail < shorter - head && old[old.length - 1 - tail] === replacement[replacement.length - 1 - tail]) tail++;
+  const lineBreak = old.indexOf("\n", old.length - tail);
+  return { head, tail: lineBreak === -1 ? 0 : old.length - lineBreak - 1 };
+}
+
 /** The line ending at a place in the file: the replaced text's first, else the nearest one before it, else the file's first. */
 function endingAt(body: string, start: number, end: number): "\r\n" | "\n" {
   let at = body.slice(start, end).indexOf("\n");
@@ -139,10 +152,13 @@ export function applyEdits(original: string, edits: readonly TextEdit[], path: s
   let text = "";
   let cursor = 0;
   for (const span of spans) {
-    const start = onDisk(span.start);
-    const end = onDisk(span.end);
+    const old = content.slice(span.start, span.end);
+    const { head, tail } = keptLines(old, span.replacement);
+    const start = onDisk(span.start + head);
+    const end = onDisk(span.end - tail);
+    const changed = span.replacement.slice(head, span.replacement.length - tail);
     const ending = endingAt(body, start, end);
-    text += body.slice(cursor, start) + (ending === "\n" ? span.replacement : span.replacement.replace(/\n/gu, ending));
+    text += body.slice(cursor, start) + (ending === "\n" ? changed : changed.replace(/\n/gu, ending));
     cursor = end;
   }
   text += body.slice(cursor);
