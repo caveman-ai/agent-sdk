@@ -174,4 +174,7 @@ test("onBackground names what is still at work: a yielded command, a server left
     await env.close();
   }
   assert.deepEqual(seen, [[]], "a closed env runs nothing");
+  // A command whose call returns only once the env has closed is not listed after that.
+  await env.exec("sleep 0.2", { background: true });
+  assert.deepEqual(seen, [[]]);
 });

@@ -426,7 +426,7 @@ export class LocalEnv implements ExecEnv {
   }
 
   private setBackground(proc: Proc, running: boolean): void {
-    if (proc.internal || this.background.has(proc.id) === running) return;
+    if (proc.internal || this.closed || this.background.has(proc.id) === running) return; // closed: the host has heard that nothing runs
     if (running) this.background.set(proc.id, proc.command);
     else this.background.delete(proc.id);
     this.onBackground?.([...this.background].map(([id, command]) => ({ id, command })));
