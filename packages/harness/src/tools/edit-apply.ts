@@ -73,17 +73,47 @@ function diskOffsets(body: string): (offset: number) => number {
   };
 }
 
-/** How much of a replaced text's two ends are whole lines the replacement leaves as they are: those keep their own line endings. */
-function keptLines(old: string, replacement: string): { head: number; tail: number } {
-  if (old === replacement) return { head: old.length, tail: 0 };
-  const shorter = Math.min(old.length, replacement.length);
-  let same = 0;
-  while (same < shorter && old[same] === replacement[same]) same++;
-  const head = same === 0 ? 0 : old.lastIndexOf("\n", same - 1) + 1;
-  let tail = 0;
-  while (tail < shorter - head && old[old.length - 1 - tail] === replacement[replacement.length - 1 - tail]) tail++;
-  const lineBreak = old.indexOf("\n", old.length - tail);
-  return { head, tail: lineBreak === -1 ? 0 : old.length - lineBreak - 1 };
+/** Past this many line pairs the middle of an edit is not matched line by line. */
+const MATCH_MAX = 1_000_000;
+
+const endingOf = (line: string | undefined): string | undefined => /\r?\n$/u.exec(line ?? "")?.[0];
+
+/**
+ * A replacement with the file's line endings, `old` being the replaced text as the file has it: a line the edit leaves as
+ * it is keeps its own, one that takes a line's place takes that line's, any other the ending before it (`ending` at first).
+ */
+function withEndings(old: string, replacement: string, ending: string): string {
+  if (ending === "\n" && !old.includes("\r\n")) return replacement;
+  if (ending === "\r\n" && !/(?<!\r)\n/u.test(old)) return replacement.replace(/\n/gu, "\r\n");
+  const before = old.split(/(?<=\n)/u);
+  const text = before.map((line) => line.replace(/\r\n$/u, "\n"));
+  const after = replacement.split(/(?<=\n)/u);
+  const rows = text.length;
+  const columns = after.length;
+  // common[row][column]: how many lines the two texts still share, in order, from there on.
+  const common = rows * columns > MATCH_MAX ? undefined : Array.from({ length: rows + 1 }, () => new Uint32Array(columns + 1));
+  if (common !== undefined) {
+    for (let row = rows - 1; row >= 0; row--) {
+      for (let column = columns - 1; column >= 0; column--) {
+        common[row]![column] = text[row] === after[column] ? common[row + 1]![column + 1]! + 1 : Math.max(common[row + 1]![column]!, common[row]![column + 1]!);
+      }
+    }
+  }
+  let out = "";
+  let last = ending;
+  let row = 0;
+  for (let column = 0; column < columns; column++) {
+    const line = after[column]!;
+    const left = common?.[row]?.[column] ?? 0;
+    // A line the edit keeps: the old ones before it that it drops are passed over.
+    if (left > 0 && (common![row]![column + 1]! < left)) while (text[row] !== line) row++;
+    const kept = row < rows && text[row] === line;
+    // Else it takes the place of the next old line, unless the edit keeps that one further on.
+    const replaces = !kept && row < rows && (common?.[row + 1]![column + 1] ?? 0) >= left;
+    if (kept || replaces) last = endingOf(before[row++]) ?? last;
+    out += line.replace(/\n$/u, last);
+  }
+  return out;
 }
 
 /** The line ending at a place in the file: the replaced text's first, else the nearest one before it, else the file's first. */
@@ -152,13 +182,9 @@ export function applyEdits(original: string, edits: readonly TextEdit[], path: s
   let text = "";
   let cursor = 0;
   for (const span of spans) {
-    const old = content.slice(span.start, span.end);
-    const { head, tail } = keptLines(old, span.replacement);
-    const start = onDisk(span.start + head);
-    const end = onDisk(span.end - tail);
-    const changed = span.replacement.slice(head, span.replacement.length - tail);
-    const ending = endingAt(body, start, end);
-    text += body.slice(cursor, start) + (ending === "\n" ? changed : changed.replace(/\n/gu, ending));
+    const start = onDisk(span.start);
+    const end = onDisk(span.end);
+    text += body.slice(cursor, start) + withEndings(body.slice(start, end), span.replacement, endingAt(body, start, end));
     cursor = end;
   }
   text += body.slice(cursor);
