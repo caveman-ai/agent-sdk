@@ -753,6 +753,7 @@ export class HarnessSession {
   #commit(added: AgentMessage[]): void {
     this.#history = this.#merged(added);
     this.#pendingCompaction = undefined;
+    this.#summarizeFrom = 0;
     this.#adding = undefined;
   }
 
@@ -766,6 +767,8 @@ export class HarnessSession {
 
   /** A compaction made inside the running loop: its summary replaces the loop context's first `upTo` messages. */
   #pendingCompaction: { upTo: number; summary: AgentMessage } | undefined;
+  /** After a summary failed in this turn: the size from which another is worth asking for. */
+  #summarizeFrom = 0;
   /** Assistant messages preserved verbatim across a compaction: their `.usage` reflects the pre-compaction context. */
   readonly #preCompactionUsage = new WeakSet<AgentMessage>();
 
@@ -931,9 +934,13 @@ export class HarnessSession {
     const pending = this.#pendingCompaction;
     const head = this.#head();
     const current = pending === undefined ? messages : [...head, pending.summary, ...messages.slice(pending.upTo)];
-    if (policy.budgetExceeded() || !this.#overLine(current)) return current;
+    const size = this.#sizeOf(current);
+    if (policy.budgetExceeded() || size < this.#summarizeFrom || !this.#overLine(current)) return current;
     const compacted = await this.#compactNonSystem(current.slice(head.length), head, signal, streamFn, config, recorder, emit, policy);
-    if ("failure" in compacted) return current;
+    if ("failure" in compacted) {
+      this.#summarizeFrom = size * 1.1; // the same request would most likely fail again, so not before every step
+      return current;
+    }
     this.#markPreCompaction(compacted.preserved);
     // The loop keeps sending its full context; from now on its first (messages.length - preserved.length) entries are this summary.
     this.#pendingCompaction = { upTo: messages.length - compacted.preserved.length, summary: compacted.summary };

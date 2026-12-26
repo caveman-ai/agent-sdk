@@ -248,6 +248,27 @@ test("in one long turn, a kept tail leaves room: compactions stay far apart", as
   }
 });
 
+test("in one long turn, a summary that failed is asked for again only once the conversation has grown", async () => {
+  let calls = 0;
+  const askedAt: number[] = [];
+  const resolved = resolveModel("faux/scripted", {}, Array.from({ length: 80 }, () => (context: TranscriptContext) => {
+    if (/summary that you write now/u.test(userTexts(context).at(-1) ?? "")) { askedAt.push(calls); return fauxStep({ text: "half a summ", stopReason: "length" }); }
+    return ++calls <= 30 ? fauxStep({ toolCalls: [{ name: "bash", arguments: { command: `printf '%0600d' ${calls}` } }] }) : fauxStep({ text: "done" });
+  }));
+  const s = session([], {
+    model: { ...resolved.model, contextWindow: 8_000, maxTokens: 1_000 }, loadout: appLoadouts().claude,
+    stream: (model, context, options) => resolved.models.streamSimple(model, context, { ...options, apiKey: "faux" }),
+  });
+  try {
+    const outcome = await s.runTurn("a long task");
+    assert.equal(outcome.finalText, "done", JSON.stringify(outcome));
+    assert.ok(askedAt.length >= 2, `asked at calls ${askedAt.join(", ")}`);
+    for (const [index, call] of askedAt.entries()) assert.ok(index === 0 || call - askedAt[index - 1]! >= 3, `asked at calls ${askedAt.join(", ")}`);
+  } finally {
+    await s.close();
+  }
+});
+
 test("an image counts by what it costs, not by its bytes: a large one compacts nothing and reaches the model", async () => {
   const image = { type: "image" as const, data: "A".repeat(2_000_000), mimeType: "image/png" };
   for (const contextWindow of [200_000, 1_000_000]) {
