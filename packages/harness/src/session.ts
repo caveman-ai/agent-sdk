@@ -612,6 +612,7 @@ export class HarnessSession {
     let retries = 0;
     let levers: LeverState | undefined;
     let policy: Policy | undefined;
+    let lastAnswer: AssistantMessage | undefined;
     const budgetStop = new Error("Turn budget reached before request");
     const finish = (status: TurnOutcome["status"], stopReason: string, error?: string): TurnOutcome => ({
       status, stopReason, ...(error === undefined ? {} : { error }), finalText: textOf([...this.#history].reverse().find((message) => message.role === "assistant")),
@@ -688,7 +689,10 @@ export class HarnessSession {
           .map((item) => ({ role: "user", content: [{ type: "text", text: item }], timestamp: Date.now() }) as AgentMessage),
       };
       const onEvent = (event: AgentEvent) => {
-        if (event.type === "message_end") this.#adding?.push(event.message);
+        if (event.type === "message_end") {
+          this.#adding?.push(event.message);
+          if (event.message.role === "assistant" && event.message.stopReason !== "error") lastAnswer = event.message;
+        }
         recorder.onEvent(event);
         emit({ type: "pi", event });
       };
@@ -727,7 +731,8 @@ export class HarnessSession {
       if (error === budgetStop && policy?.stopReason !== undefined) {
         // The loop stopped before returning its messages. Commit the completed ones, including any compaction.
         this.#commit(this.#adding ?? []);
-        return { status: "stopped", stopReason: policy.stopReason, finalText: "", usage: turn.usage() };
+        this.#keepalive?.pause(); // No next request will replace the summary's old cache prefix.
+        return { status: "stopped", stopReason: policy.stopReason, finalText: textOf(lastAnswer), usage: turn.usage() };
       }
       return finish(abort.signal.aborted ? "stopped" : "error", abort.signal.aborted ? "aborted" : "harness_error", error instanceof Error ? error.message : String(error));
     } finally {
