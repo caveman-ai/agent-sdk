@@ -41,6 +41,8 @@ export type PatchHunk =
 export interface PatchIO {
   /** The file's text, or undefined when it does not exist. */
   read(path: string): Promise<string | undefined>;
+  /** Whether the file exists, for a hunk that needs none of its text (a deletion). Defaults to reading it. */
+  exists?(path: string): Promise<boolean>;
   /** Writes the file, creating its parent directories. */
   write(path: string, text: string): Promise<void>;
   remove(path: string): Promise<void>;
@@ -202,6 +204,15 @@ export interface PatchOptions {
   nearest?: boolean;
 }
 
+/** The files a patch names; empty when it does not parse ({@link applyPatch} then says why). */
+export function patchPaths(text: string): string[] {
+  try {
+    return parsePatch(text).flatMap((hunk) => (hunk.kind === "update" && hunk.moveTo !== undefined ? [hunk.path, hunk.moveTo] : [hunk.path]));
+  } catch {
+    return [];
+  }
+}
+
 export async function applyPatch(text: string, io: PatchIO, options: PatchOptions = {}): Promise<PatchSummary> {
   const hunks = parsePatch(text);
   const resolve = (path: string) => io.resolve?.(path) ?? path;
@@ -225,6 +236,9 @@ export async function applyPatch(text: string, io: PatchIO, options: PatchOption
   const modified: string[] = [];
   const deleted: string[] = [];
   for (const hunk of hunks) {
+    // A deletion needs none of the file's text, so its encoding does not matter.
+    const key = resolve(hunk.path);
+    if (hunk.kind === "delete" && io.exists !== undefined && !files.has(key) && await io.exists(key)) files.set(key, { original: "", current: "" });
     const file = await load(hunk.path);
     if (hunk.kind === "add") {
       file.current = hunk.contents;

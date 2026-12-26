@@ -27,7 +27,8 @@ import type { ToolConfig } from "../../loadout.ts";
 import { IMAGE_MAX_BYTES, limitsOf, readExisting, sniffImage } from "../compact.ts";
 import { shapeOutput, type ShapeConfig } from "../shape.ts";
 import { estimateTokens, type TokenEstimate } from "../tokens.ts";
-import { applyPatch, formatPatchSummary, PatchError, type PatchIO } from "./apply-patch.ts";
+import { editableText, withFiles } from "../file-edit.ts";
+import { applyPatch, formatPatchSummary, PatchError, patchPaths, type PatchIO } from "./apply-patch.ts";
 import type { McpToolHandle } from "../../mcp.ts";
 import { execToolSample, type NestedToolSpec } from "./describe.ts";
 import { cutNoticeText, formattedTruncateText, overBudget } from "./format.ts";
@@ -340,7 +341,7 @@ export function nestedTools(shared: NestedShared, configs: Partial<Record<Nested
       } });
     } else if (name === "apply_patch") {
       const { nearest } = limitsOf(name, config, { nearest: false });
-      tools.push({ ...base, async execute(raw) {
+      tools.push({ ...base, async execute(raw, { signal }) {
         count(name);
         const args = argsOf(raw, "input");
         const patch = typeof args.input === "string" ? args.input : typeof args.patch === "string" ? args.patch : undefined;
@@ -351,9 +352,12 @@ export function nestedTools(shared: NestedShared, configs: Partial<Record<Nested
           resolve: (path) => env.resolvePath(path),
           async read(path) {
             const data = await readExisting(env, path);
-            const text = typeof data === "string" ? undefined : Buffer.from(data).toString("utf8");
+            const text = typeof data === "string" ? undefined : editableText(data, path);
             originals.set(path, text);
             return text;
+          },
+          async exists(path) {
+            return typeof await readExisting(env, path) !== "string";
           },
           async write(path, text) {
             await env.writeFile(path, text);
@@ -371,7 +375,7 @@ export function nestedTools(shared: NestedShared, configs: Partial<Record<Nested
           },
         };
         try {
-          const summary = await applyPatch(patch, io, { nearest });
+          const summary = await withFiles(env, patchPaths(patch), () => applyPatch(patch, io, { nearest }), signal);
           // A patch that leaves every file as it was (an Add File with the same content) is not progress.
           if (summary.changed) {
             ledger.mutated = true;

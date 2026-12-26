@@ -24,6 +24,7 @@ import type { ExecEnv } from "../env/types.ts";
 import type { McpToolHandle } from "../mcp.ts";
 import { scriptProblem, type SavedScript, type ScriptStore } from "../scripts.ts";
 import { applyEdits } from "./edit-apply.ts";
+import { editableText, withFiles } from "./file-edit.ts";
 import { CellSandbox, quickjsModule } from "./exec/codemode.ts";
 import type { AnyTool, ToolDetails } from "./compact.ts";
 import { hookTools, type NestedHooks } from "./hooks.ts";
@@ -409,7 +410,7 @@ export function programTool(
           case "write": {
             if (typeof args.path !== "string" || typeof args.content !== "string") throw new Error(`${callName}: \`path\` and \`content\` must be strings`);
             return counted(callName, async () => {
-              await targetEnv.writeFile(args.path as string, args.content as string);
+              await withFiles(targetEnv, [args.path as string], () => targetEnv.writeFile(args.path as string, args.content as string), callSignal);
               mutated = true;
               return { bytes: Buffer.byteLength(args.content as string, "utf8") };
             }, callSignal);
@@ -419,9 +420,13 @@ export function programTool(
               throw new Error(`${callName}: \`path\`, \`old_string\` and \`new_string\` must be strings`);
             }
             return counted(callName, async () => {
-              const original = Buffer.from(await targetEnv.readFile(args.path as string)).toString("utf8");
-              const applied = applyEdits(original, [{ oldText: args.old_string as string, newText: args.new_string as string }], args.path as string, { fuzzy: true });
-              await targetEnv.writeFile(args.path as string, applied.text);
+              const path = args.path as string;
+              const applied = await withFiles(targetEnv, [path], async () => {
+                const original = editableText(await targetEnv.readFile(path), path);
+                const edited = applyEdits(original, [{ oldText: args.old_string as string, newText: args.new_string as string }], path, { fuzzy: true });
+                await targetEnv.writeFile(path, edited.text);
+                return edited;
+              }, callSignal);
               mutated = true;
               return { replaced: applied.replaced };
             }, callSignal);

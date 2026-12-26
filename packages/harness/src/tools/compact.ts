@@ -17,6 +17,7 @@ import type { Loadout, ToolConfig } from "../loadout.ts";
 import { LoadoutError } from "../loadout.ts";
 import { capHead, capHeadTail } from "./cap.ts";
 import { applyEdits, type TextEdit } from "./edit-apply.ts";
+import { editableText, withFiles } from "./file-edit.ts";
 import { shapeOutput } from "./shape.ts";
 import { parseUntil, processTarget, UNTIL_DESCRIPTION, UNTIL_MAX_MS, untilLine, waitUntil, withoutUntilTimes } from "./wait-until.ts";
 
@@ -475,12 +476,14 @@ const editTool: Builder = (config, { env }) => {
       if (typeof oldText === "string" && typeof newText === "string") return { path: String(raw.path ?? raw.file_path ?? ""), edits: [{ oldText, newText }] };
       return raw as { path: string; edits: TextEdit[] };
     },
-    async execute(_id, params: { path: string; edits: TextEdit[] }) {
-      const data = await readExisting(env, params.path);
-      if (typeof data === "string") throw new Error(`File not found: ${params.path}`);
-      const original = Buffer.from(data).toString("utf8");
-      const applied = applyEdits(original, params.edits, params.path, { fuzzy: limits.fuzzy });
-      await env.writeFile(params.path, applied.text);
+    async execute(_id, params: { path: string; edits: TextEdit[] }, signal) {
+      const applied = await withFiles(env, [params.path], async () => {
+        const data = await readExisting(env, params.path);
+        if (typeof data === "string") throw new Error(`File not found: ${params.path}`);
+        const edited = applyEdits(editableText(data, params.path), params.edits, params.path, { fuzzy: limits.fuzzy });
+        await env.writeFile(params.path, edited.text);
+        return edited;
+      }, signal);
       const note = applied.fuzzy > 0 ? ` (${applied.fuzzy} matched after whitespace/quote normalization)` : "";
       return result(`Successfully replaced ${applied.replaced} block(s) in ${params.path}.${note}`, { truncated: false, mutated: true });
     },
@@ -498,8 +501,8 @@ const writeTool: Builder = (config, { env }) => {
       content: Type.String({ description: "Content to write to the file" }),
     }),
     executionMode: "sequential",
-    async execute(_id, params: { path: string; content: string }) {
-      await env.writeFile(params.path, params.content);
+    async execute(_id, params: { path: string; content: string }, signal) {
+      await withFiles(env, [params.path], () => env.writeFile(params.path, params.content), signal);
       return result(`Successfully wrote ${Buffer.byteLength(params.content, "utf8")} bytes to ${params.path}`, { truncated: false, mutated: true });
     },
   });
