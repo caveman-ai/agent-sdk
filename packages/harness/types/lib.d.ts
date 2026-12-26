@@ -116,8 +116,16 @@ export interface ExecEnv {
   close(): Promise<void>;
   configureShell?(settings: Record<string, unknown>): void;
 }
+/** A command still at work after its call returned: left running at its yield, or finished with processes left behind (`server &`). */
+export interface BackgroundCommand {
+  /** The command's handle; only one left at its yield can be polled, waited on or killed by it. */
+  id: string;
+  command: string;
+}
 export interface LocalEnvOptions {
   cwd: string;
+  /** Called with every background command whenever one starts or ends (not on Windows for processes left behind). */
+  onBackground?: (running: BackgroundCommand[]) => void;
   /** Extra variables for every command (win over the allowlisted host ones: PATH, HOME, USER, LANG, ...). */
   env?: Record<string, string>;
   keepScratch?: boolean;
@@ -130,6 +138,17 @@ export interface LocalEnvOptions {
   shell?: string;
   /** The platform to behave as (default process.platform); for tests. */
   platform?: string;
+}
+/** A command's output its caller has not seen yet, for a host's own ExecEnv: at most `max` bytes (32 MiB), the newest. */
+export declare class CommandOutput {
+  constructor(max?: number);
+  totalBytes: number;
+  /** Adds what the command wrote; returns it as text for a live view, a character split between two chunks whole. */
+  push(chunk: Uint8Array): string;
+  /** Adds a line of the host's own, on a line of its own; returns it for the live view. */
+  note(line: string): string;
+  /** The output since the last take. Until `finished`, a character still arriving waits for the next. */
+  take(finished: boolean): { output: string; truncated: boolean };
 }
 /**
  * This host: an allowlisted environment, no ambient secrets. POSIX: /bin/bash (or /bin/sh), each command in its own
