@@ -18,10 +18,9 @@ import { runHarness } from "../src/run.ts";
 import {
   HarnessSession,
   isCompactionSummary,
-  type ProgramAskOptions,
-  type ProgramSubagentOptions,
   type SessionEvent,
 } from "../src/session.ts";
+import type { ProgramAskOptions, ProgramSubagentOptions } from "../src/tools/program.ts";
 import { estimateTokens } from "../src/tools/tokens.ts";
 
 const makeTempDir = (prefix: string) => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
