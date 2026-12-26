@@ -191,6 +191,9 @@ const MAX_SESSION_ID = 64;
 const ZERO: TurnUsage = { requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, costUsd: 0 };
 const COST_PROBE_USAGE: Usage = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1_000_000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 
+/** A summary's output cap, its reasoning included. */
+const SUMMARY_MAX_TOKENS = 32_000;
+
 const SUMMARY_REASON = {
   full: "Your context is nearly full, so this conversation is about to be replaced by a summary that you write now.",
   asked: "The user asked to compact this conversation: it is about to be replaced by a summary that you write now.",
@@ -336,7 +339,7 @@ function compactionSplitCandidates(messages: readonly AgentMessage[], keepRecent
 }
 
 /** What a summary's request takes from the turn's: the same prefix, reasoning and wire rewrites. */
-type SummaryConfig = Pick<AgentLoopConfig, "convertToLlm" | "reasoning" | "cacheRetention" | "maxRetries" | "onPayload">;
+type SummaryConfig = Pick<AgentLoopConfig, "model" | "convertToLlm" | "reasoning" | "cacheRetention" | "maxRetries" | "onPayload">;
 
 const toLlm: AgentLoopConfig["convertToLlm"] = (messages) => messages.filter((message) =>
   message.role === "system" || message.role === "user" || message.role === "assistant" || message.role === "toolResult");
@@ -547,6 +550,7 @@ export class HarnessSession {
     return {
       model, loadout, thinking, reasoning, abort, emit, recorder, effort, wire, streamFn,
       request: {
+        model: wire.model,
         ...(reasoning === undefined ? {} : { reasoning }),
         cacheRetention: loadout.wire.cache_retention,
         maxRetries: loadout.wire.max_retries,
@@ -642,7 +646,6 @@ export class HarnessSession {
       const prompt: AgentMessage = { role: "user", content: merged, timestamp: Date.now() };
       const hooks = this.#options.hooks;
       const config: AgentLoopConfig = {
-        model: wire.model,
         ...turn.request,
         sessionId: this.#sessionId,
         ...(loadout.wire.max_output_tokens === undefined ? {} : { maxTokens: loadout.wire.max_output_tokens }),
@@ -835,13 +838,13 @@ export class HarnessSession {
     const limit = bounds.limit > 0 ? bounds.limit : this.#model.contextWindow;
     const { reserve } = bounds;
     const { toSummarize, preserved } = this.#selectCompactionSplit(nonSystem, head, limit, reserve);
-    const summary = await this.#summarize([...head, ...toSummarize], signal, streamFn, config, recorder, emit, cause);
+    const summary = await this.#summarize([...head, ...toSummarize], signal, streamFn, config, recorder, emit, cause, policy);
     if ("failure" in summary) return summary;
     if (preserved.length > 0) {
       const estimator = this.#options.compaction?.estimator ?? "bytes4";
       const actualSize = estimateMessageTokens([...head, summary.message, ...preserved], estimator);
       if (actualSize + reserve >= limit && !policy.budgetExceeded()) {
-        const fullSummary = await this.#summarize([...head, ...nonSystem], signal, streamFn, config, recorder, emit, cause);
+        const fullSummary = await this.#summarize([...head, ...nonSystem], signal, streamFn, config, recorder, emit, cause, policy);
         if (!("failure" in fullSummary)) return { summary: fullSummary.message, preserved: [] };
       }
     }
@@ -856,7 +859,7 @@ export class HarnessSession {
    */
   async #summarize(
     messages: AgentMessage[], signal: AbortSignal, streamFn: StreamFn, config: SummaryConfig, recorder: Recorder, emit: (event: SessionEvent) => void,
-    cause: CompactionCause,
+    cause: CompactionCause, policy: Pick<Policy, "budgetExceeded">,
   ): Promise<{ message: AgentMessage } | { failure: string }> {
     const ask: AgentMessage = { role: "user", content: [{ type: "text", text: summaryRequest(cause) }], timestamp: Date.now() };
     const llm = await config.convertToLlm([...messages, ask]);
@@ -866,9 +869,9 @@ export class HarnessSession {
     for (let attempt = 0; ; attempt++) {
       const started = performance.now();
       try {
-        const stream = await streamFn(this.#model, { messages: llm, tools: this.#tools.map(toToolDeclaration) } as never, {
+        const stream = await streamFn(config.model, { messages: llm, tools: this.#tools.map(toToolDeclaration) } as never, {
           ...(config.reasoning === undefined ? {} : { reasoning: config.reasoning }), sessionId: this.#sessionId, cacheRetention: config.cacheRetention,
-          maxRetries: config.maxRetries, maxTokens: Math.min(this.#model.maxTokens || 16_000, 16_000), signal,
+          maxRetries: config.maxRetries, maxTokens: Math.min(this.#model.maxTokens || SUMMARY_MAX_TOKENS, SUMMARY_MAX_TOKENS), signal,
           ...(config.onPayload === undefined ? {} : { onPayload: config.onPayload }),
         } as never);
         reply = await (stream as unknown as { result(): Promise<AssistantMessage> }).result();
@@ -877,13 +880,15 @@ export class HarnessSession {
       }
       (this.#sideSink ?? ((kind, message, latency) => recorder.sideRequest(kind, message, latency)))("compaction", reply, performance.now() - started);
       emit({ type: "side_usage", kind: "compaction", usage: usageOf([reply], this.#model, this.#loadout) });
-      if (reply.stopReason !== "error" || attempt >= retry.attempts || signal.aborted || !isRetryableAssistantError(reply)) break;
+      if (reply.stopReason !== "error" || attempt >= retry.attempts || signal.aborted || policy.budgetExceeded() || !isRetryableAssistantError(reply)) break;
       const delayMs = retryDelayMs(retry, attempt + 1, reply.errorMessage);
       emit({ type: "retry", attempt: attempt + 1, of: retry.attempts, delayMs, error: reply.errorMessage });
       if (!(await sleep(delayMs, signal))) break;
     }
     const text = textOf(reply).trim();
     if (reply.stopReason === "error" || reply.stopReason === "aborted") return { failure: reply.errorMessage ?? reply.stopReason };
+    // Cut at its output limit it lacks what comes last (what is open, the next steps): the conversation stays instead.
+    if (reply.stopReason === "length") return { failure: "the summary was longer than its output limit" };
     if (text === "") return { failure: "the model answered with no summary" };
     emit({ type: "compacted", summaryTokens: reply.usage.output, before });
     const env = this.#envText() === "" ? [] : [this.#envText()];
@@ -948,11 +953,14 @@ export function portableMessages(messages: readonly unknown[], declared: Readonl
   const foreign = new Map<string, string>();
   const out: AgentMessage[] = [];
   const open = new Map<string, string>();
+  /** Results as text of the running batch: they follow its last tool result, which a provider wants right after the calls. */
+  const asText: AgentMessage[] = [];
   const closeCalls = (timestamp: number) => {
     for (const [toolCallId, toolName] of open) {
       out.push({ role: "toolResult", toolCallId, toolName, content: [{ type: "text", text: CUT_CALL }], isError: true, timestamp } as AgentMessage);
     }
     open.clear();
+    out.push(...asText.splice(0));
   };
   for (const raw of messages) {
     const message = raw as AgentMessage & { content?: unknown; toolCallId?: unknown; isError?: unknown };
@@ -980,7 +988,7 @@ export function portableMessages(messages: readonly unknown[], declared: Readonl
       const text = Array.isArray(message.content)
         ? (message.content as unknown as Record<string, unknown>[]).map((part) => (part.type === "text" ? String(part.text) : `[${String(part.type)}]`)).join("")
         : "";
-      out.push({ role: "user", content: [{ type: "text", text: `[${name} ${message.isError === true ? "failed" : "returned"}] ${clip(text, 4_000)}` }], timestamp: message.timestamp ?? Date.now() } as AgentMessage);
+      asText.push({ role: "user", content: [{ type: "text", text: `[${name} ${message.isError === true ? "failed" : "returned"}] ${clip(text, 4_000)}` }], timestamp: message.timestamp ?? Date.now() } as AgentMessage);
       continue;
     }
     if (message.role === "user" || message.role === "assistant") out.push(message);

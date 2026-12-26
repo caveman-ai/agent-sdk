@@ -20,7 +20,7 @@ import { loadoutHash } from "../src/loadout.ts";
 import type { McpToolHandle } from "../src/mcp.ts";
 import { fauxStep, resolveModel } from "../src/models.ts";
 import { buildTools } from "../src/run.ts";
-import { HarnessSession, isCompactionSummary, type CallInfo, type SessionEvent } from "../src/session.ts";
+import { HarnessSession, isCompactionSummary, portableMessages, type CallInfo, type SessionEvent } from "../src/session.ts";
 import { eventsOf, type Body, type Step } from "./openai-loopback.ts";
 
 const root = () => realpathSync(mkdtempSync(join(tmpdir(), "harness-lib-")));
@@ -335,6 +335,44 @@ test("a failed or stopped compact() leaves the conversation as it was; a transie
   }
 });
 
+test("a summary cut at its output limit is no summary, and a spent budget is not spent again on a retry", async () => {
+  const cut = session([() => fauxStep({ text: "one" }), () => fauxStep({ text: "half a summ", stopReason: "length" })]);
+  try {
+    await cut.runTurn("first task");
+    const before = cut.messages;
+    const outcome = await cut.compact();
+    assert.deepEqual([outcome.stopReason, outcome.error], ["compaction_failed", "the summary was longer than its output limit"]);
+    assert.deepEqual(cut.messages, before);
+  } finally {
+    await cut.close();
+  }
+  let calls = 0;
+  const events: SessionEvent[] = [];
+  const steps = Array.from({ length: 6 }, () => () => { calls++; return calls === 1 ? fauxStep({ text: "one" }) : fauxStep({ stopReason: "error", errorMessage: "503 overloaded" }); });
+  const capped = session(steps, { compactAt: 1e-6 });
+  try {
+    await capped.runTurn("first task");
+    await capped.runTurn("second task", { budgets: { tokens: 1 }, onEvent: (event) => events.push(event) });
+    assert.equal(calls <= 3, true, `${calls} requests`);
+    assert.equal(events.filter((event) => event.type === "side_usage" && event.kind === "compaction").length <= 1, true);
+  } finally {
+    await capped.close();
+  }
+});
+
+test("a restored batch keeps its tool results together: open calls first, then what became text", () => {
+  const call = (id: string, name: string) => ({ type: "toolCall", id, name, arguments: {} });
+  const result = (id: string, text: string) => ({ role: "toolResult", toolCallId: id, toolName: "x", content: [{ type: "text", text }], isError: false, timestamp: 1 });
+  const restored = portableMessages([
+    { role: "user", content: "go", timestamp: 1 },
+    { role: "assistant", stopReason: "toolUse", content: [call("a", "gone"), call("b", "bash"), call("c", "bash")], timestamp: 1 },
+    result("a", "from a"), result("b", "from b"),
+  ], new Set(["bash"]));
+  assert.deepEqual(restored.map((message) => `${message.role} ${(message as { toolCallId?: string }).toolCallId ?? ""}`.trim()), ["user", "assistant", "toolResult b", "toolResult c", "user"]);
+  assert.match(JSON.stringify(restored[3]), /its outcome is unknown/u);
+  assert.match(JSON.stringify(restored[4]), /\[gone returned\] from a/u);
+});
+
 test("a host's session id is the prompt cache key across a restored conversation, and never a gate's id", async () => {
   const keys: unknown[] = [];
   const gates: string[] = [];
@@ -530,6 +568,39 @@ test("app-general: a coding session's calls continue as text; with no host tools
     assert.equal(outcome.usage.requests, 2, "the summary and the answer");
   } finally {
     await s.close();
+  }
+});
+
+test("compact() asks on the exact prefix a GPT turn sent: the same input, tools, effort and cache key, then the request", async () => {
+  const bodies: Body[] = [];
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      bodies.push(JSON.parse(raw) as Body);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(eventsOf({ text: `answer ${bodies.length}` }, bodies.length).map(([type, data]) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`).join(""));
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  process.env.LOOPBACK_KEY = "sk-test";
+  const resolved = resolveModel("openai/gpt-6.1-sol", { openaiBaseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, apiKeyEnv: "LOOPBACK_KEY" });
+  const s = new HarnessSession({
+    model: resolved.model, stream: (model, context, options) => resolved.models.streamSimple(model, context, { ...options, apiKey: resolved.apiKey() }),
+    effort: "high", loadout: appLoadouts().gpt, env: new LocalEnv({ cwd: root() }), sessionId: "chat-1",
+  });
+  try {
+    await s.runTurn("one");
+    await s.runTurn("two");
+    assert.equal((await s.compact()).stopReason, "compacted");
+    const [, turn, summary] = bodies as [Body, Body, Body];
+    assert.deepEqual((summary.input as Body[]).slice(0, (turn.input as Body[]).length), turn.input);
+    for (const key of ["model", "instructions", "tools", "reasoning", "prompt_cache_key"]) assert.deepEqual(summary[key], turn[key], key);
+    assert.equal(summary.prompt_cache_key, "chat-1");
+    assert.match(JSON.stringify((summary.input as Body[]).at(-1)), /The user asked to compact this conversation/u);
+  } finally {
+    await s.close();
+    server.close();
   }
 });
 
