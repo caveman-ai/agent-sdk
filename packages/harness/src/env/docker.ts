@@ -653,7 +653,7 @@ export class DockerEnv implements ExecEnv {
 
   private proc(handle: string): Proc {
     const proc = this.procs.get(handle);
-    if (proc === undefined) throw new Error(`no background process ${JSON.stringify(handle)} (it finished and its output was returned, or it never existed)`);
+    if (proc === undefined) throw new Error(`no background process ${JSON.stringify(handle)} (it ended and its output was returned, or the session that started it closed and ended it)`);
     return proc;
   }
 }
