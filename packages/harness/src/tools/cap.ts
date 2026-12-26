@@ -17,7 +17,7 @@ export interface Capped {
 const bytes = (text: string) => Buffer.byteLength(text, "utf8");
 
 /** `text` cut to a byte budget at a character boundary, from the start or the end. */
-function cutBytes(text: string, maxBytes: number, from: "start" | "end"): string {
+export function cutBytes(text: string, maxBytes: number, from: "start" | "end"): string {
   const encoded = Buffer.from(text, "utf8");
   if (encoded.length <= maxBytes) return text;
   if (from === "start") {

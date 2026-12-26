@@ -86,10 +86,14 @@ test("budgets: the call budget stops a runaway loop, concurrency caps parallel c
   assert.match(textOf(await gated.execute("p3", { code } as never) as never), /1,2,3,4 serialized-in-pairs/u);
 
   const slow = programTool(env(), [], { ...DEFAULT_PROGRAM_LIMITS, timeout_s: 1 });
-  const timedOut = textOf(await slow.execute("p4", { code: "print('before'); await bash({ command: 'sleep 5' }); print('after');" } as never) as never);
-  assert.match(timedOut, /^before\n/u, "output printed before the timeout is kept");
-  assert.doesNotMatch(timedOut, /^after$/mu);
-  assert.match(timedOut, /Execution timed out after 1000 ms\nTool calls before it stopped:\n- bash: 1 did not finish\nA call that did not finish may still have changed something: check before you repeat it\.\n\[program failed:/u);
+  const waited = textOf(await slow.execute("p4", { code: "await Promise.all([bash({ command: 'sleep 1.5' }), bash({ command: 'sleep 1.2' })]); print('after');" } as never) as never);
+  assert.match(waited, /^after\n\[program finished: 2 tool calls/u, "time in calls is not the program's");
+  for (const forever of ["while (true) {}", "for (;;) await bash({ command: 'sleep 0.2' }).then(() => { const end = Date.now() + 400; while (Date.now() < end); })"]) {
+    const timedOut = textOf(await slow.execute("p4", { code: `print('before'); await bash({ command: 'true' }); ${forever}; print('after');` } as never) as never);
+    assert.match(timedOut, /^before\n/u, "output printed before the timeout is kept");
+    assert.doesNotMatch(timedOut, /^after$/mu);
+    assert.match(timedOut, /the program ran for its 1 s, not counting its calls\nTool calls before it stopped:\n- bash: \d+ finished/u);
+  }
 });
 
 test("sandbox functions; a script error is reported with the output so far; long output keeps head and tail and spills to a file", async () => {
@@ -119,17 +123,18 @@ test("sandbox functions; a script error is reported with the output so far; long
   assert.equal((long as { details: { truncated: boolean } }).details.truncated, true);
 });
 
-test("the description gives each connector tool a one-line signature; past the budget, names only; describe() returns a schema", async () => {
+test("the description gives each connector tool a one-line signature; past the budget, the rest by name; describe() returns a schema", async () => {
   const session = await connect();
   const description = programDescription(session.tools, DEFAULT_PROGRAM_LIMITS);
   assert.match(description, /^items__list_items\(\{cursor\?: integer\}\): List items, 25 a page\.$/mu);
   assert.match(description, /^items__update_item\(\{id: integer, status: string\}\): Set an item's status\.$/mu);
   assert.match(description, /^items__boom\(\{\}\): Always fails\.$/mu);
   assert.ok(description.length < 1800, `description is ${description.length} chars`);
-  const many = Array.from({ length: 120 }, (_, i) => ({ ...session.tools[2]!, qualified: `big__tool_${i}`, description: "x".repeat(100) }));
-  const namesOnly = programDescription(many, DEFAULT_PROGRAM_LIMITS);
-  assert.match(namesOnly, /Names: big__tool_0, big__tool_1,/u);
-  assert.doesNotMatch(namesOnly, /cursor/u);
+  const many = Array.from({ length: 160 }, (_, i) => ({ ...session.tools[2]!, qualified: `big__tool_${i}`, description: "x".repeat(100) }));
+  const some = programDescription(many, DEFAULT_PROGRAM_LIMITS);
+  const signatures = some.split("\n").filter((line) => /^big__tool_\d+\(/u.test(line));
+  assert.ok(signatures.length > 80 && signatures.length < 160 && signatures.join("\n").length <= 16_000, `${signatures.length} signatures`);
+  assert.match(some, new RegExp(`^More, by name \\(describe one before you call it\\): big__tool_${signatures.length}, .*, big__tool_159\\.$`, "mu"));
   const tool = programTool(env(), session.tools, DEFAULT_PROGRAM_LIMITS);
   const out = textOf(await tool.execute("p8", { code: "const d = await describe('items__list_items'); print(Object.keys(d.input_schema.properties));" } as never) as never);
   assert.match(out, /\[\s*"cursor"\s*\]/u);
@@ -307,4 +312,24 @@ test("ask() in a run: the run's model and effort answer it, and its usage joins 
   assert.equal(result.side_requests?.program_ask?.requests, 2);
   assert.match(systems[0]!, /You answer one question/u);
   assert.equal(result.usage.requests, 2, "side calls are not agent-loop requests");
+});
+
+test("a failed connector call says what the tool takes; ids past 2^53 keep their digits; output is cut by bytes", async () => {
+  const session = await connect();
+  const tool = programTool(env(), session.tools, { ...DEFAULT_PROGRAM_LIMITS, max_output_bytes: 2000 });
+  const run = async (code: string) => textOf(await tool.execute("d1", { code } as never) as never);
+  assert.match(await run("await tools.items__get_item({ id: 999 });"), /items__get_item: no item 999\nIt takes items__get_item\(\{id: integer\}\)/u);
+  const unknown = await run("await tools.items__nope({});");
+  assert.match(unknown, /items__nope/u);
+  assert.doesNotMatch(unknown, /searchTools/u);
+
+  const ids = { ...session.tools[0]!, qualified: "big__ids", call: async () => ({ text: '{"id":1234567890123456789,"n":42,"rows":[{"id":-9007199254740993}],"f":1.5}', isError: false }) };
+  const big = programTool(env(), [ids], DEFAULT_PROGRAM_LIMITS);
+  assert.match(textOf(await big.execute("d2", { code: "print(JSON.stringify(await tools.big__ids({})));" } as never) as never),
+    /\{"id":"1234567890123456789","n":42,"rows":\[\{"id":"-9007199254740993"\}\],"f":1\.5\}/u);
+
+  const wide = await run("for (let i = 0; i < 400; i++) print('列' + i + '✓✓✓✓✓✓');");
+  assert.ok(Buffer.byteLength(wide) < 2400, `${Buffer.byteLength(wide)} bytes`);
+  assert.doesNotMatch(wide, /\uFFFD/u);
+  await session.close();
 });
