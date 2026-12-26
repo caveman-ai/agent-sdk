@@ -612,6 +612,7 @@ export class HarnessSession {
     let retries = 0;
     let levers: LeverState | undefined;
     let policy: Policy | undefined;
+    const budgetStop = new Error("Turn budget reached before request");
     const finish = (status: TurnOutcome["status"], stopReason: string, error?: string): TurnOutcome => ({
       status, stopReason, ...(error === undefined ? {} : { error }), finalText: textOf([...this.#history].reverse().find((message) => message.role === "assistant")),
       usage: turn.usage(),
@@ -650,7 +651,12 @@ export class HarnessSession {
         sessionId: this.#sessionId,
         ...(loadout.wire.max_output_tokens === undefined ? {} : { maxTokens: loadout.wire.max_output_tokens }),
         toolExecution: loadout.policy.tool_execution,
-        transformContext: (messages, signal) => this.#inLoop(messages, signal ?? abort.signal, streamFn, config, recorder, emit, policy!),
+        transformContext: async (messages, signal) => {
+          const context = await this.#inLoop(messages, signal ?? abort.signal, streamFn, config, recorder, emit, policy!);
+          // A summary can spend the remaining budget. Pi starts the next request as soon as this hook returns.
+          if (policy!.budgetExceeded()) throw budgetStop;
+          return context;
+        },
         prepareRequest: (request) => {
           const next = levers!.requestLevel();
           recorder.requestStart(request.context.messages.length, next?.level, next?.reason);
@@ -718,6 +724,11 @@ export class HarnessSession {
       }
       return finish("finished", "done");
     } catch (error) {
+      if (error === budgetStop && policy?.stopReason !== undefined) {
+        // The loop stopped before returning its messages. Commit the completed ones, including any compaction.
+        this.#commit(this.#adding ?? []);
+        return { status: "stopped", stopReason: policy.stopReason, finalText: "", usage: turn.usage() };
+      }
       return finish(abort.signal.aborted ? "stopped" : "error", abort.signal.aborted ? "aborted" : "harness_error", error instanceof Error ? error.message : String(error));
     } finally {
       this.#adding = undefined;
