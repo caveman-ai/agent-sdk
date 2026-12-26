@@ -204,6 +204,21 @@ export interface ThreadQueuedItem {
   readonly createdAt?: string;
 }
 
+export interface ThreadStreamingToolArgs {
+  readonly id: string;
+  readonly name: string;
+  readonly rawArgs: string;
+}
+
+export interface ThreadUiBlock {
+  readonly id: string;
+  readonly component: string;
+  readonly props: Readonly<Record<string, unknown>>;
+  readonly streaming: boolean;
+  readonly fallback_markdown: string;
+  readonly turnId?: string;
+}
+
 export interface ThreadViewState {
   readonly thread: Record<string, any> | null;
   readonly capabilities: Record<string, boolean> | null;
@@ -215,6 +230,8 @@ export interface ThreadViewState {
   readonly messages: readonly ThreadMessage[];
   readonly streamingText: string;
   readonly streamingThinking: string;
+  readonly streamingToolArgs: Readonly<Record<string, ThreadStreamingToolArgs>>;
+  readonly uiBlocks: readonly ThreadUiBlock[];
   readonly workGroups: readonly ThreadWorkGroup[];
   readonly pendingApproval: Record<string, any> | null;
   readonly pendingQuestions: Record<string, any> | null;
@@ -302,3 +319,20 @@ export declare function useTypeToFocus(options: {
   readonly targetRef: { current: HTMLElement | null };
   readonly enabled?: boolean;
 }): void;
+
+export interface PreservedStateStore {
+  get<T>(scopeKey: string, blockId: string, fallback: T): T;
+  set<T>(scopeKey: string, blockId: string, nextOrUpdater: T | ((prev: T) => T), fallback: T): T;
+  clearScope(scopeKey: string): void;
+  subscribe(scopeKey: string, blockId: string, listener: () => void): () => void;
+  size(): number;
+}
+
+export declare function createPreservedStateStore(options?: { readonly maxScopes?: number }): PreservedStateStore;
+
+export declare function usePreservedBlockState<T>(
+  scopeKey: string,
+  blockId: string,
+  initialState: T,
+  store?: PreservedStateStore,
+): readonly [T, (next: T | ((prev: T) => T)) => T];

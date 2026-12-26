@@ -14,7 +14,13 @@ export {
   type AgentBuildResult,
   type AgentBuildTool,
 } from "./build.ts";
-export { runInProcess, type InProcessRunOptions, type InProcessRunResult } from "./inprocess.ts";
+export {
+  runInProcess,
+  streamInProcess,
+  type InProcessRunOptions,
+  type InProcessRunResult,
+  type InProcessStream,
+} from "./inprocess.ts";
 export { LiveEventCoalescer, type LiveEventCoalescerOptions } from "./coalescer.ts";
 export {
   assertSafeThreadId,
@@ -86,9 +92,15 @@ export { gateRulesForTools, toHarnessTool, type ToHarnessToolOptions } from "./h
 export {
   CavemanError,
   EPHEMERAL_EVENT_TYPES,
+  extractStreamingUiBlocks,
   isEphemeralEvent,
+  isUiComponentKind,
   isValidEventType,
+  parseStreamingUiBlock,
+  repairPartialJson,
   SESSION_EVENT_TYPE_RE,
+  UI_COMPONENT_KINDS,
+  uiBlockFallbackMarkdown,
   ZERO_USAGE,
   type ApprovalAsk,
   type Ask,
@@ -113,6 +125,23 @@ export {
   type StopReason,
   type StructuredQuestion,
   type ToolAsk,
+  type UiBlock,
+  type UiBlockProps,
+  type UiCalloutProps,
+  type UiChartDatum,
+  type UiChartProps,
+  type UiChecklistItem,
+  type UiChecklistProps,
+  type UiComparisonProps,
+  type UiComparisonRow,
+  type UiComponentKind,
+  type UiKvItem,
+  type UiKvProps,
+  type UiMetricItem,
+  type UiMetricsProps,
+  type UiTabItem,
+  type UiTabsProps,
+  type UiTone,
   type Usage,
   type UserEvent,
 } from "./types.ts";
