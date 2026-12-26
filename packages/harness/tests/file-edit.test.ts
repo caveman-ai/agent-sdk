@@ -127,6 +127,9 @@ test("an edit keeps every line ending it does not touch, and writes new lines wi
   assert.equal(apply("a\nb\r\nc\n", "a\nb\nc\n", "a\nX\nY\nb\nc\n"), "a\nX\nY\nb\r\nc\n", "lines put before an unchanged one");
   assert.equal(applyEdits("a\r\nb\nc\n", [{ oldText: "a\nb", newText: "a\nb" }, { oldText: "c", newText: "C" }], "f").text, "a\r\nb\nC\n", "an edit that changes nothing beside one that does");
   assert.throws(() => apply("a\r\nb\r\n", "a\nb", "a\r\nb"), /No changes made/u);
+  const long = Array.from({ length: 4000 }, (_, index) => `line ${index}${index % 3 ? "\n" : "\r\n"}`).join("");
+  const quoted = long.replace(/\r\n/gu, "\n");
+  assert.equal(apply(long, quoted, quoted.replace("line 2000\n", "line 2000\nnew\n")), long.replace("line 2000\n", "line 2000\nnew\n"), "one line put into a quote of thousands");
   // Whatever is replaced, the text is the plain replacement with some line endings kept.
   let seed = 7;
   const random = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;

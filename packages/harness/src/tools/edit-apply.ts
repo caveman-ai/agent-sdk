@@ -73,7 +73,7 @@ function diskOffsets(body: string): (offset: number) => number {
   };
 }
 
-/** Past this many line pairs the middle of an edit is not matched line by line. */
+/** Past this many line pairs, what an edit changes between its first and last changed line is not matched line by line. */
 const MATCH_MAX = 1_000_000;
 
 const endingOf = (line: string | undefined): string | undefined => /\r?\n$/u.exec(line ?? "")?.[0];
@@ -85,9 +85,18 @@ const endingOf = (line: string | undefined): string | undefined => /\r?\n$/u.exe
 function withEndings(old: string, replacement: string, ending: string): string {
   if (ending === "\n" && !old.includes("\r\n")) return replacement;
   if (ending === "\r\n" && !/(?<!\r)\n/u.test(old)) return replacement.replace(/\n/gu, "\r\n");
-  const before = old.split(/(?<=\n)/u);
-  const text = before.map((line) => line.replace(/\r\n$/u, "\n"));
-  const after = replacement.split(/(?<=\n)/u);
+  const allBefore = old.split(/(?<=\n)/u);
+  const allText = allBefore.map((line) => line.replace(/\r\n$/u, "\n"));
+  const allAfter = replacement.split(/(?<=\n)/u);
+  // The lines both ends share need no matching: a small change in a long quote stays small.
+  const shorter = Math.min(allText.length, allAfter.length);
+  let head = 0;
+  while (head < shorter && allText[head] === allAfter[head]) head++;
+  let tail = 0;
+  while (tail < shorter - head && allText[allText.length - 1 - tail] === allAfter[allAfter.length - 1 - tail]) tail++;
+  const before = allBefore.slice(head, allBefore.length - tail);
+  const text = allText.slice(head, allText.length - tail);
+  const after = allAfter.slice(head, allAfter.length - tail);
   const rows = text.length;
   const columns = after.length;
   // common[row][column]: how many lines the two texts still share, in order, from there on.
@@ -99,8 +108,8 @@ function withEndings(old: string, replacement: string, ending: string): string {
       }
     }
   }
-  let out = "";
-  let last = ending;
+  let out = allBefore.slice(0, head).join("");
+  let last = endingOf(allBefore[head - 1]) ?? ending;
   let row = 0;
   for (let column = 0; column < columns; column++) {
     const line = after[column]!;
@@ -113,7 +122,7 @@ function withEndings(old: string, replacement: string, ending: string): string {
     if (kept || replaces) last = endingOf(before[row++]) ?? last;
     out += line.replace(/\n$/u, last);
   }
-  return out;
+  return out + allBefore.slice(allBefore.length - tail).join("");
 }
 
 /** The line ending at a place in the file: the replaced text's first, else the nearest one before it, else the file's first. */
