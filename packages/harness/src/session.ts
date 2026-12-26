@@ -805,12 +805,12 @@ export function portableMessages(messages: readonly unknown[], declared: Readonl
   for (const raw of messages) {
     const message = raw as AgentMessage & { content?: unknown; toolCallId?: unknown; isError?: unknown };
     if (message.role === "assistant" && Array.isArray(message.content)) {
-      const content = (message.content as unknown as Record<string, unknown>[]).map((part) => {
+      const content = message.content.map((part) => {
         if (part.type !== "toolCall" || declared.has(String(part.name))) return part;
         foreign.set(String(part.id), String(part.name));
-        return { type: "text", text: `[called ${String(part.name)} ${clip(JSON.stringify(part.arguments ?? {}), 2_000)}]` };
+        return { type: "text" as const, text: `[called ${String(part.name)} ${clip(JSON.stringify(part.arguments ?? {}), 2_000)}]` };
       });
-      out.push({ ...message, content } as AgentMessage);
+      out.push({ ...message, content });
       continue;
     }
     if (message.role === "toolResult") {

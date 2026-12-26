@@ -98,7 +98,8 @@ export class LiveEventCoalescer {
     if (!isEphemeralEvent(event)) {
       // Flush any buffered delta before a durable event to preserve exact ordering.
       this.flush();
-      this.onEmit(event);
+      // A listener can unsubscribe while receiving the buffered delta.
+      if (!this.disposed) this.onEmit(event);
       return;
     }
 
@@ -113,6 +114,7 @@ export class LiveEventCoalescer {
 
     if (this.pending !== null) {
       this.flush();
+      if (this.disposed) return;
     }
 
     this.pending = event;
@@ -146,7 +148,7 @@ export class LiveEventCoalescer {
 
   dispose(): void {
     if (this.disposed) return;
-    this.flush();
     this.disposed = true;
+    this.flush();
   }
 }

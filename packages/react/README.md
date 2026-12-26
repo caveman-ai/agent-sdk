@@ -139,7 +139,7 @@ after being away longer than that window, it says so instead of silently handing
 you a transcript missing its middle. `gap` carries `requestedSeq` and
 `earliestSeq`. The authoritative outcome is always `GET /runs/:id`.
 
-Reconnects inside the window are seamless: events carry their protocol sequence
+Reconnects inside the window resume in place: events carry their protocol sequence
 as the SSE event id, so `EventSource` resumes from `Last-Event-ID` with no
 duplicates.
 

@@ -1,8 +1,4 @@
-# packages/create-caveman-agent
-
-> **Repository routing:** this repository is the source of truth for
-> `@caveman-ai/create-agent`. Initializer product work lands here first and is
-> mirrored out deliberately; other checkouts carry integration copies only.
+# packages/create-agent
 
 Zero-runtime-dependency npm initializer for `@caveman-ai/agent`. `src/index.ts`
 parses provider/template/install flags, copies the selected template into a
@@ -16,7 +12,7 @@ Ambiguous noninteractive provider selection fails without a partial target.
 `--no-install` supports callers that manage dependencies. Generated projects
 declare their own TypeScript and Node type dependencies.
 
-First-run honesty (F8): the template's `run.ts` fails with a named next step,
+First-run honesty: the template's `run.ts` fails with a named next step,
 never a stack trace — usage line, ticket-not-found with the real ticket list,
 and a one-line message + doctor pointer for framework errors. Eval fixtures
 name tickets with literal `new URL("…", import.meta.url)` — a computed

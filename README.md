@@ -4,13 +4,8 @@
 
 # Caveman Agent SDK (`caveman-ai/agent-sdk`)
 
-**The open-source Harness engine and production TypeScript Agent SDK.**<br>
-Build, evaluate, and run AI agents in-process on the exact Apache-2.0 harness that powers Caveman Code — or deploy the same definition to Caveman Cloud. Zero daemon, zero lock-in.
-
-<a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111?style=flat-square" alt="Apache-2.0"></a>
-<a href="#quickstart"><img src="https://img.shields.io/badge/node-%3E%3D22-111?style=flat-square" alt="Node >= 22"></a>
-<a href="#harness-engine"><img src="https://img.shields.io/badge/engine-Harness-111?style=flat-square" alt="Harness"></a>
-<a href="#examples"><img src="https://img.shields.io/badge/examples-5_tested_recipes-111?style=flat-square" alt="5 tested recipes"></a>
+**The open-source Harness engine and TypeScript Agent SDK.**<br>
+Build, evaluate, and run AI agents in-process on the Apache-2.0 harness that powers Caveman Code, or deploy the same definition to Caveman Cloud. Local runs need no daemon and no account.
 
 <table>
 <tr>
@@ -40,7 +35,7 @@ Looking for something else in Caveman?
 
 Most agent frameworks wrap an LLM `while` loop and leave tool-surface design, prompt-cache economics, human-in-the-loop approvals, and evaluation to you.
 
-Caveman lets exact-pinned **Pi** own the model wire and turn loop, and layers the open-source **Harness** engine and production SDK directly on top:
+Caveman lets exact-pinned **Pi** own the model wire and turn loop, and layers the open-source **Harness** engine and the SDK on top:
 
 - **Model-native tool surfaces.** `appLoadoutFor(model)` gives GPT on Responses API Codex's `exec` QuickJS code-mode surface (`exec_command`, `apply_patch`, `write_stdin`, `wait`, `view_image`), gives Claude the 5-tool compact surface (`read` without line-number bloat, `bash`, `wait`, fuzzy `edit`, `write`, parallel calls), and strips all coding tools and prompts for general agents (`computer: "none"` / `app-general`).
 - **QuickJS code-mode MCP (`with_mcp`).** MCP tools run inside a sandboxed QuickJS WASM cell with 1-line tool signatures and `ask()` fan-out — loaded only when MCP servers are attached, avoiding context bloat when idle.
@@ -275,7 +270,7 @@ Apache-2.0 (with `@caveman-ai/protocol`, `@caveman-ai/evals`, and `caveman-evals
 
 <div align="center">
 
-🪨 **Caveman Agent SDK — built by [Caveman](https://caveman.so).**
+**Caveman Agent SDK, built by [Caveman](https://caveman.so).**
 
 <sub>
 <a href="./docs/index.mdx">Docs</a> ·
