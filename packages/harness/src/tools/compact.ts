@@ -126,8 +126,8 @@ type Builder = (config: ToolConfig, context: ToolBuildContext, shared: Shared) =
 const define = <S extends TSchema>(tool: AgentTool<S, ToolDetails>): AnyTool => tool as unknown as AnyTool;
 
 interface Shared {
-  /** Full output seen so far per background handle, for spill files. */
-  seen: Map<string, string>;
+  /** Output seen so far per background handle, for spill files, and whether its start was dropped. */
+  seen: Map<string, { text: string; dropped: boolean }>;
   /** The command behind each background handle, for result shaping when a wait sees it finish. */
   commands: Map<string, string>;
   spillCount: number;
@@ -153,8 +153,12 @@ function sharedState(context: ToolBuildContext): Shared {
       }
     },
     async commandText(run, key, waitedS, command) {
-      const full = newestText((shared.seen.get(key) ?? "") + run.output);
-      if (run.running) shared.seen.set(key, full);
+      const before = shared.seen.get(key);
+      const gathered = (before?.text ?? "") + run.output;
+      const full = newestText(gathered);
+      const dropped = run.truncated || before?.dropped === true || full.length < gathered.length;
+      const log = dropped ? "its newest output" : "full output";
+      if (run.running) shared.seen.set(key, { text: full, dropped });
       else shared.seen.delete(key);
       let spillPath: string | undefined;
       let output = run.output;
@@ -169,13 +173,13 @@ function sharedState(context: ToolBuildContext): Shared {
         }
       }
       const capped = capHeadTail(output, loadout.limits.output_cap_lines, loadout.limits.output_cap_bytes, (lines, bytes) =>
-        `[... ${lines > 0 ? `${lines} lines, ` : ""}${bytes} bytes omitted${spillPath === undefined ? "" : `; full output: ${spillPath}`} ...]`);
+        `[... ${lines > 0 ? `${lines} lines, ` : ""}${bytes} bytes omitted${spillPath === undefined ? "" : `; ${log}: ${spillPath}`} ...]`);
       let body = capped.text;
       if ((capped.truncated || run.truncated) && shaped === undefined) {
         spillPath = await shared.spill(key.startsWith("p") ? key : `out-${++shared.spillCount}`, full);
         if (spillPath !== undefined) {
           body = capHeadTail(run.output, loadout.limits.output_cap_lines, loadout.limits.output_cap_bytes, (lines, bytes) =>
-            `[... ${lines > 0 ? `${lines} lines, ` : ""}${bytes} bytes omitted; full output: ${spillPath} ...]`).text;
+            `[... ${lines > 0 ? `${lines} lines, ` : ""}${bytes} bytes omitted; ${log}: ${spillPath} ...]`).text;
         }
       }
       const parts = [body.trim() === "" ? "(no output)" : body.replace(/\n$/u, "")];

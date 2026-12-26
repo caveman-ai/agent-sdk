@@ -117,6 +117,22 @@ test("a command started with an already-aborted signal is killed at once", async
   }
 });
 
+test("a process that left the command's group logs on while the env is open, and ends as it logs once the env is closed", async () => {
+  const cwd = workdir();
+  const env = new LocalEnv({ cwd });
+  const detached = `const { spawn } = require("node:child_process"); const child = spawn("/bin/sh", ["-c", "while :; do echo line; sleep 0.1; done"], { detached: true, stdio: ["ignore", "inherit", "inherit"] }); console.log(child.pid); child.unref();`;
+  const run = await env.exec(`${JSON.stringify(process.execPath)} -e '${detached}'`);
+  const pid = Number(run.output.split("\n")[0]);
+  try {
+    await new Promise((done) => setTimeout(done, 700));
+    assert.ok(alive(pid), "its log is read");
+    await env.close();
+    assert.ok(await until(() => !alive(pid), 5_000), "nobody reads it any more");
+  } finally {
+    if (alive(pid)) process.kill(pid, "SIGKILL");
+  }
+});
+
 test("onBackground names what is still at work: a yielded command, a server left behind; nothing for a pipeline or an internal command", async () => {
   const seen: string[][] = [];
   const env = new LocalEnv({ cwd: mkdtempSync(join(tmpdir(), "harness-groups-")), onBackground: (running) => seen.push(running.map((item) => `${item.id} ${item.command}`)) });

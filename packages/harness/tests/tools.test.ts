@@ -109,6 +109,26 @@ test("bash yields on timeout: the command keeps running and wait resumes it", as
   }
 });
 
+test("a log whose start was dropped is never called the full output, in this view or a later one", async () => {
+  const { env, call } = setup();
+  try {
+    const views = [
+      { exitCode: null, output: "a\n".repeat(60_000), truncated: true, durationMs: 1, totalBytes: 1, running: true, handle: "p1" },
+      { exitCode: 0, output: "b\n".repeat(60_000), truncated: false, durationMs: 1, totalBytes: 1, running: false },
+    ];
+    env.exec = async () => views[0]!;
+    env.wait = async () => views[1]!;
+    const first = (await call("bash", { command: "x" })).text;
+    const last = (await call("wait", { handle: "p1" })).text;
+    for (const text of [first, last]) {
+      assert.match(text, /; its newest output: \S+\.log \.\.\.\]/u);
+      assert.doesNotMatch(text, /full output/u);
+    }
+  } finally {
+    await env.close();
+  }
+});
+
 test("a stop ends the command its call waits for, not one an earlier call left running", async () => {
   const { env, call } = setup();
   try {

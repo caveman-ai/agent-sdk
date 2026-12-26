@@ -36,6 +36,7 @@ import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process"
 import { existsSync, statSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
+import type { Readable } from "node:stream";
 import { dirname, join, posix, resolve, win32 } from "node:path";
 import {
   CMD_VAR, currentUid, guardedProcesses, HYGIENE_ENV, hygieneFlags, isBash, offArgvScript, selfKillRefusal, WatchStop, watchStopNote,
@@ -189,6 +190,8 @@ export class LocalEnv implements ExecEnv {
   /** What onBackground reports, by handle. */
   private readonly background = new Map<string, string>();
   private readonly onBackground: LocalEnvOptions["onBackground"];
+  /** Pipes read on for what a finished command left behind; close() closes them, which a process that left its group notices as it logs. */
+  private readonly draining = new Set<Readable>();
   private pruneTimer: NodeJS.Timeout | undefined;
   private reaper: ChildProcess | undefined;
   private baseEnv: Record<string, string>;
@@ -365,6 +368,7 @@ export class LocalEnv implements ExecEnv {
       }
     }
     this.groups.clear();
+    for (const pipe of this.draining) pipe.destroy();
     if (this.background.size > 0) {
       this.background.clear();
       this.onBackground?.([]);
@@ -517,6 +521,8 @@ export class LocalEnv implements ExecEnv {
         const grace = setTimeout(() => {
           for (const pipe of [child.stdout!, child.stderr!]) {
             pipe.off("data", onData).resume();
+            this.draining.add(pipe);
+            pipe.once("close", () => this.draining.delete(pipe));
             (pipe as unknown as { unref?: () => void }).unref?.();
           }
           finish(code);
