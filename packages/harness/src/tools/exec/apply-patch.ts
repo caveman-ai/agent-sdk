@@ -41,6 +41,8 @@ export type PatchHunk =
 export interface PatchIO {
   /** The file's text, or undefined when it does not exist. */
   read(path: string): Promise<string | undefined>;
+  /** Whether a file `read` refuses exists: a hunk that replaces or removes it whole needs none of its text. */
+  exists?(path: string): Promise<boolean>;
   /** Writes the file, creating its parent directories. */
   write(path: string, text: string): Promise<void>;
   remove(path: string): Promise<void>;
@@ -202,10 +204,20 @@ export interface PatchOptions {
   nearest?: boolean;
 }
 
+/** The files a patch names; empty when it does not parse ({@link applyPatch} then says why). */
+export function patchPaths(text: string): string[] {
+  try {
+    return parsePatch(text).flatMap((hunk) => (hunk.kind === "update" && hunk.moveTo !== undefined ? [hunk.path, hunk.moveTo] : [hunk.path]));
+  } catch {
+    return [];
+  }
+}
+
 export async function applyPatch(text: string, io: PatchIO, options: PatchOptions = {}): Promise<PatchSummary> {
   const hunks = parsePatch(text);
   const resolve = (path: string) => io.resolve?.(path) ?? path;
-  const files = new Map<string, { original: string | undefined; current: string | undefined }>();
+  /** A file before the patch and as the hunks so far leave it: its text, undefined for no file, null for one that is there but is not text. */
+  const files = new Map<string, { original: string | null | undefined; current: string | null | undefined }>();
   const load = async (path: string) => {
     const key = resolve(path);
     let file = files.get(key);
@@ -221,11 +233,19 @@ export async function applyPatch(text: string, io: PatchIO, options: PatchOption
     }
     return file;
   };
+  /** A file whose whole content the hunk replaces or removes: one that is not text is no obstacle. */
+  const loadReplaced = (path: string) => load(path).catch(async (error: unknown) => {
+    const key = resolve(path);
+    if (await io.exists?.(key) !== true) throw error;
+    const file: { original: string | null | undefined; current: string | null | undefined } = { original: null, current: null };
+    files.set(key, file);
+    return file;
+  });
   const added: string[] = [];
   const modified: string[] = [];
   const deleted: string[] = [];
   for (const hunk of hunks) {
-    const file = await load(hunk.path);
+    const file = await (hunk.kind === "update" ? load(hunk.path) : loadReplaced(hunk.path));
     if (hunk.kind === "add") {
       file.current = hunk.contents;
       added.push(hunk.path);
@@ -238,9 +258,9 @@ export async function applyPatch(text: string, io: PatchIO, options: PatchOption
       deleted.push(hunk.path);
       continue;
     }
-    const next = updateText(hunk.path, file.current, hunk.chunks, options.nearest === true);
+    const next = updateText(hunk.path, file.current!, hunk.chunks, options.nearest === true);
     if (hunk.moveTo !== undefined && resolve(hunk.moveTo) !== resolve(hunk.path)) {
-      (await load(hunk.moveTo)).current = next;
+      (await loadReplaced(hunk.moveTo)).current = next;
       file.current = undefined;
       modified.push(hunk.moveTo);
     } else {
@@ -250,7 +270,7 @@ export async function applyPatch(text: string, io: PatchIO, options: PatchOption
   }
   let changed = false;
   for (const [key, file] of files) {
-    if (file.current !== undefined && file.current !== file.original) {
+    if (typeof file.current === "string" && file.current !== file.original) {
       await io.write(key, file.current);
       changed = true;
     }

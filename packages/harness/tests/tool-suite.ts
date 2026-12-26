@@ -31,6 +31,7 @@ export function countedEnv(env: ExecEnv): { env: ExecEnv; calls: string[] } {
     get(target, key) {
       const value = Reflect.get(target, key, target);
       if (typeof value !== "function") return value;
+      if (key === "resolvePath") return value.bind(target); // reads nothing: no round trip
       return (...args: unknown[]) => {
         calls.push(String(key));
         return (value as (...a: unknown[]) => unknown).apply(target, args);
