@@ -67,12 +67,12 @@ test("a call stopped while it waits for a file never changes it, and the next on
   const stop = new AbortController();
   const ran: string[] = [];
   const holding = withFiles(env, ["a", "b"], async () => { await first.promise; ran.push("first"); });
-  const stopped = withFiles(env, ["b", "a"], async () => { ran.push("stopped"); }, stop.signal);
+  const stopped = assert.rejects(withFiles(env, ["b", "a"], async () => { ran.push("stopped"); }, stop.signal), /stop/u);
   const next = withFiles(env, ["./a"], async () => { ran.push("next"); });
   stop.abort(new Error("stop"));
   first.resolve();
   await holding;
-  await assert.rejects(stopped, /stop/u);
+  await stopped;
   await next;
   assert.deepEqual(ran, ["first", "next"]);
 });
