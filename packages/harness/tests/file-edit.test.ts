@@ -4,7 +4,7 @@
  * endings of the text it does not touch.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -94,6 +94,20 @@ test("a file that is not UTF-8 is refused and stays byte for byte; deleting it w
   writeFileSync(join(cwd, "a.txt"), latin1);
   await turn("gpt", cwd, [{ name: "exec", arguments: { input: `await tools.apply_patch("*** Begin Patch\\n*** Delete File: a.txt\\n*** End Patch");` } }]);
   assert.throws(() => readFileSync(join(cwd, "a.txt")), /ENOENT/u);
+});
+
+test("a patch replaces or removes a file whole, whatever its bytes", async () => {
+  const after = async (hunks: string, files: Record<string, string | Buffer>) => {
+    const cwd = dirOf();
+    for (const [name, data] of Object.entries(files)) writeFileSync(join(cwd, name), data);
+    await turn("gpt", cwd, [{ name: "exec", arguments: { input: `await tools.apply_patch(${JSON.stringify(`*** Begin Patch\n${hunks}\n*** End Patch`)});` } }]);
+    return Object.fromEntries(readdirSync(cwd).sort().map((name) => [name, readFileSync(join(cwd, name), "utf8")]));
+  };
+  const latin1 = Buffer.from("caf\u00e9\n", "latin1");
+  assert.deepEqual(await after("*** Add File: a.txt\n+new", { "a.txt": latin1 }), { "a.txt": "new\n" });
+  assert.deepEqual(await after("*** Update File: b.txt\n*** Move to: a.txt\n@@\n-old\n+new", { "a.txt": latin1, "b.txt": "old\n" }), { "a.txt": "new\n" });
+  assert.deepEqual(await after("*** Delete File: a.txt\n*** Add File: a.txt", { "a.txt": "stale\n" }), { "a.txt": "" });
+  assert.deepEqual(await after("*** Delete File: a.txt\n*** Add File: a.txt", { "a.txt": latin1 }), { "a.txt": "" });
 });
 
 test("an edit keeps every line ending it does not touch, and writes new lines with those around them", () => {
