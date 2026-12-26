@@ -264,6 +264,15 @@ const MODULE_NAMES: Record<string, string[]> = {
   "python-docx": ["docx"], "python-pptx": ["pptx"], pyjwt: ["jwt"], pyzmq: ["zmq"], "psycopg2-binary": ["psycopg2"], "tensorflow-cpu": ["tensorflow"],
 };
 
+/** A word without the dots, dashes and underscores around it. */
+function trimMarks(word: string): string {
+  let start = 0;
+  let end = word.length;
+  while (start < end && "._-".includes(word[start]!)) start++;
+  while (end > start && "._-".includes(word[end - 1]!)) end--;
+  return word.slice(start, end);
+}
+
 /**
  * Whether the grader runs a code file (absolute): the task names it (path or
  * file name), or names a code file in the same directory other than the
@@ -273,8 +282,9 @@ const MODULE_NAMES: Record<string, string[]> = {
  */
 export function gradedCode(task: string, cwd: string): (path: string) => boolean {
   const dirs = new Set<string>();
-  for (const [token] of task.matchAll(/[\w./-]*[\w-]\.[A-Za-z0-9]{1,8}\b/gu)) {
-    if (isCode(token)) dirs.add(posix.dirname(token.startsWith("/") ? posix.normalize(token) : posix.join(cwd, token)));
+  for (const word of task.split(/[^\w./-]+/u)) {
+    const token = /^.*[\w-]\.[A-Za-z0-9]{1,8}\b/u.exec(word)?.[0];
+    if (token !== undefined && isCode(token)) dirs.add(posix.dirname(token.startsWith("/") ? posix.normalize(token) : posix.join(cwd, token)));
   }
   dirs.delete(cwd);
   return (path: string) => mentioned(task, path, cwd) || dirs.has(posix.dirname(path));
@@ -418,7 +428,7 @@ export class TravelJit {
     this.recorder = options.recorder;
     this.task = options.task;
     this.graded = gradedCode(options.task, options.env.cwd);
-    this.taskWords = new Set(options.task.toLowerCase().split(/[^a-z0-9_.-]+/u).map((word) => word.replace(/^[._-]+|[._-]+$/gu, "")).flatMap((word) => [word, normalizeDist(word)]));
+    this.taskWords = new Set(options.task.toLowerCase().split(/[^a-z0-9_.-]+/u).map(trimMarks).flatMap((word) => [word, normalizeDist(word)]));
   }
 
   /** The start state (travel.ts readTravelStart, shared with travel_check): marker, scratch-looking paths, package snapshot. */
