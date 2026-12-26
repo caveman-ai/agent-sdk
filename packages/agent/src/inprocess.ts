@@ -170,11 +170,12 @@ function gateOn(loadout: { readonly tools: Readonly<Record<string, unknown>> }, 
     }));
   });
   if (covering.length === 0) return gate;
-  const strictest = (rule: GateRule): GateRule => {
-    const risks = covering.filter((cover) => namesTool(rule, cover.tool)).map(riskOf);
-    return risks.length === 0 ? rule : { ...rule, risk: risks.reduce((left, right) => stricterRisk(left, right)!, riskOf(rule)) };
-  };
-  return { ...gate, rules: [...gate.rules, ...covering].map(strictest) };
+  // Ahead of a rule that names a covered tool, the same rule for that tool alone, at the strictest risk: a pattern's other tools keep theirs.
+  const covered = [...new Set(covering.map((rule) => rule.tool))];
+  const atStrictest = (rule: GateRule): GateRule[] => covered.filter((tool) => namesTool(rule, tool)).map((tool) => ({
+    ...rule, tool, risk: covering.filter((cover) => cover.tool === tool).map(riskOf).reduce((left, right) => stricterRisk(left, right)!, riskOf(rule)),
+  }));
+  return { ...gate, rules: [...gate.rules, ...covering].flatMap((rule) => [...atStrictest(rule), rule]) };
 }
 
 interface SubagentLedger {

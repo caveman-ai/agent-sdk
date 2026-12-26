@@ -701,6 +701,8 @@ test("a Gate rule for one surface's tool holds where another surface does its wo
     const both = (patch: GateRule, own: GateRule) => requests([{ tool: "apply_patch", action: "patch", ...patch }, { tool: "write", action: "write", ...own }], nested);
     assert.deepEqual(await both({ risk: "low" } as GateRule, { risk: "critical" } as GateRule), [{ tool: "write", risk: "critical", action: "write" }], "a stricter rule for the tool itself applies");
     assert.deepEqual(await both({ risk: "critical" } as GateRule, { risk: "low" } as GateRule), [{ tool: "write", risk: "critical", action: "write" }], "and never lowers the risk");
+    assert.deepEqual((await requests([{ tool: "apply_patch", risk: "critical" }, { tool: /^(?:write|bash)$/u, risk: "low" }], nested)).map(({ tool, risk }) => `${tool} ${risk}`),
+      ["write critical", "bash low"], "a pattern's other tools keep their own risk");
     assert.deepEqual(await both({ risk: "medium" } as GateRule, { when: () => false } as unknown as GateRule), [{ tool: "write", risk: "medium", action: "patch" }], "what its condition leaves open still asks");
   }
   assert.equal(existsSync(join(dir, "out.txt")), true, "the ungated write ran");
