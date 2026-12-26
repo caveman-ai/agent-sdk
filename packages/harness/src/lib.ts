@@ -4,7 +4,7 @@
  * pi-ai passes its own `streamSimple`, which only has to speak pi-ai's event stream.
  */
 export { compactionThreshold, HarnessSession, isCompactionSummary, portableMessages } from "./session.ts";
-export type { CallInfo, CompactionOptions, HarnessSessionOptions, NestedCall, SessionEvent, SessionHooks, TurnOptions, TurnOutcome, TurnUsage } from "./session.ts";
+export type { CallInfo, CompactionOptions, CompactOptions, HarnessSessionOptions, NestedCall, SessionEvent, SessionHooks, TurnOptions, TurnOutcome, TurnUsage } from "./session.ts";
 export type { Budgets } from "./policy.ts";
 export type { ProgramAsk, ProgramAskOptions, ProgramExtras, ProgramSubagent, ProgramSubagentOptions, ProgramSubagentResult } from "./tools/program.ts";
 export { estimateTokens, type TokenEstimate } from "./tools/tokens.ts";

@@ -182,6 +182,185 @@ test("past the compaction line the conversation becomes a marked summary before 
   }
 });
 
+test("compact() summarizes a short conversation on request, with the person's words, the env block, and no turn of its own", async () => {
+  const seen: string[][] = [];
+  const events: SessionEvent[] = [];
+  const s = session([
+    () => fauxStep({ text: "first answer" }),
+    (context) => { seen.push(userTexts(context)); return fauxStep({ text: "the summary" }); },
+    (context) => { seen.push(userTexts(context)); return fauxStep({ text: "second answer" }); },
+  ]);
+  try {
+    const empty = await s.compact();
+    assert.deepEqual([empty.status, empty.stopReason, empty.usage.requests], ["finished", "nothing", 0], "nothing to summarize yet: no request");
+    await s.runTurn("first task");
+    const outcome = await s.compact({ instructions: "keep the API decisions", onEvent: (event) => events.push(event) });
+    assert.deepEqual([outcome.status, outcome.stopReason, outcome.usage.requests], ["finished", "compacted", 1]);
+    assert.match(seen[0]!.at(-1)!, /^The user asked to compact this conversation/u);
+    assert.match(seen[0]!.at(-1)!, /The user asks of the summary: keep the API decisions$/u);
+    assert.deepEqual(events.map((event) => event.type), ["side_usage", "compacted"]);
+    assert.equal(s.messages.length, 1);
+    await s.runTurn("second task");
+    assert.ok(isCompactionSummary(seen[1]![0]!));
+    assert.match(seen[1]![0]!, /the summary\n\n<env>\ncwd: /u, "the env block the first message carried is kept");
+    assert.doesNotMatch(seen[1]![0]!, /Continue from here/u, "the person's next message says what comes next");
+    assert.equal(seen[1]!.at(-1), "second task");
+  } finally {
+    await s.close();
+  }
+});
+
+test("compact() keeps the recent turns the session is set to keep", async () => {
+  const s = session([
+    () => fauxStep({ text: "one" }), () => fauxStep({ text: "two" }), () => fauxStep({ text: "the summary" }),
+  ], { compaction: { keepRecentTurns: 1 } });
+  try {
+    await s.runTurn("first task");
+    await s.runTurn("second task");
+    assert.equal((await s.compact()).stopReason, "compacted");
+    assert.deepEqual(s.messages.map((message) => message.role), ["user", "user", "assistant"]);
+    assert.match(JSON.stringify(s.messages[1]), /second task/u);
+  } finally {
+    await s.close();
+  }
+});
+
+test("in one long turn, a kept tail leaves room: compactions stay far apart", async () => {
+  const steps = 40;
+  let calls = 0;
+  const compactedAt: number[] = [];
+  const resolved = resolveModel("faux/scripted", {}, Array.from({ length: 200 }, () => (context: TranscriptContext) => {
+    if (/summary that you write now/u.test(userTexts(context).at(-1) ?? "")) return fauxStep({ text: "the summary" });
+    return ++calls <= steps ? fauxStep({ toolCalls: [{ name: "bash", arguments: { command: `printf '%01200d' ${calls}` } }] }) : fauxStep({ text: "done" });
+  }));
+  const s = session([], {
+    model: { ...resolved.model, contextWindow: 10_000, maxTokens: 1_000 }, compaction: { keepRecentTurns: 1 }, loadout: appLoadouts().claude,
+    stream: (model, context, options) => resolved.models.streamSimple(model, context, { ...options, apiKey: "faux" }),
+  });
+  try {
+    const outcome = await s.runTurn("a long task", { onEvent: (event) => { if (event.type === "compacted") compactedAt.push(calls); } });
+    assert.equal(outcome.finalText, "done", JSON.stringify(outcome));
+    assert.ok(compactedAt.length >= 2, `compacted at calls ${compactedAt.join(", ")}`);
+    for (const [index, call] of compactedAt.entries()) assert.ok(index === 0 || call - compactedAt[index - 1]! >= 4, `compacted at calls ${compactedAt.join(", ")}`);
+    assert.ok(s.messages.length > 4, "the latest steps stay as they were");
+  } finally {
+    await s.close();
+  }
+});
+
+test("an image counts by what it costs, not by its bytes: a large one compacts nothing and reaches the model", async () => {
+  const image = { type: "image" as const, data: "A".repeat(2_000_000), mimeType: "image/png" };
+  for (const contextWindow of [200_000, 1_000_000]) {
+    let seen = 0;
+    const events: SessionEvent[] = [];
+    const resolved = resolveModel("faux/scripted", {}, [
+      () => fauxStep({ text: "one" }),
+      (context) => { seen = JSON.stringify(context.messages).split('"type":"image"').length - 1; return fauxStep({ text: "two" }); },
+    ]);
+    const s = session([], {
+      model: { ...resolved.model, contextWindow, input: ["text", "image"] },
+      stream: (model, context, options) => resolved.models.streamSimple(model, context, { ...options, apiKey: "faux" }),
+    });
+    try {
+      await s.runTurn("first task");
+      assert.equal((await s.runTurn([{ type: "text", text: "look" }, image], { onEvent: (event) => events.push(event) })).finalText, "two");
+      assert.equal(events.some((event) => event.type === "compacted"), false, `${contextWindow}: no compaction`);
+      assert.equal(seen, 1, "the model gets the image");
+    } finally {
+      await s.close();
+    }
+  }
+});
+
+test("the conversation is readable as a turn runs, and restoring one that was cut says which call has no outcome", async () => {
+  const saved: string[] = [];
+  let s: HarnessSession;
+  const save = () => saved.push(JSON.stringify(s.messages));
+  s = session([
+    () => fauxStep({ toolCalls: [{ name: "bash", arguments: { command: "echo first" }, id: "call_a" }] }),
+    () => fauxStep({ toolCalls: [{ name: "bash", arguments: { command: "echo second" }, id: "call_b" }] }),
+    () => fauxStep({ text: "done" }),
+  ], { hooks: { beforeCall: async () => { save(); return undefined; } } });
+  try {
+    await s.runTurn("the request");
+    const first = JSON.parse(saved[0]!) as typeof s.messages;
+    assert.deepEqual(first.map((message) => message.role), ["user", "assistant"], "the request and the call are there before the call runs");
+    const second = JSON.parse(saved[1]!) as typeof s.messages;
+    assert.deepEqual(second.map((message) => message.role), ["user", "assistant", "toolResult", "assistant"]);
+    assert.deepEqual(s.messages.map((message) => message.role), ["user", "assistant", "toolResult", "assistant", "toolResult", "assistant"]);
+    let seen: TranscriptContext | undefined;
+    const restored = session([(context) => { seen = context; return fauxStep({ text: "checked" }); }], { messages: second });
+    try {
+      assert.equal((await restored.runTurn("Continue where you left off.")).finalText, "checked");
+    } finally {
+      await restored.close();
+    }
+    const results = seen!.messages.filter((message) => message.role === "toolResult").map((message) => JSON.stringify(message));
+    assert.equal(results.length, 2);
+    assert.match(results[0]!, /first/u);
+    assert.match(results[1]!, /"toolCallId":"call_b".*its outcome is unknown/u);
+    assert.match(userTexts(seen!)[0]!, /the request/u);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a failed or stopped compact() leaves the conversation as it was; a transient error is retried", async () => {
+  const failure = (errorMessage: string) => () => fauxStep({ stopReason: "error", errorMessage });
+  const failing = session([() => fauxStep({ text: "one" }), failure("invalid request")]);
+  try {
+    await failing.runTurn("first task");
+    const before = failing.messages;
+    const outcome = await failing.compact();
+    assert.deepEqual([outcome.status, outcome.stopReason, outcome.error], ["error", "compaction_failed", "invalid request"]);
+    assert.deepEqual(failing.messages, before);
+    const stopped = await failing.compact({ signal: AbortSignal.abort() });
+    assert.deepEqual([stopped.status, stopped.stopReason], ["stopped", "aborted"]);
+    assert.deepEqual(failing.messages, before);
+  } finally {
+    await failing.close();
+  }
+  const events: SessionEvent[] = [];
+  const base = appLoadouts().claude;
+  const flaky = session([() => fauxStep({ text: "one" }), failure("503 overloaded"), () => fauxStep({ text: "the summary" })],
+    { loadout: { ...base, policy: { ...base.policy, retry: { ...base.policy.retry, base_ms: 1 } } } });
+  try {
+    await flaky.runTurn("first task");
+    const outcome = await flaky.compact({ onEvent: (event) => events.push(event) });
+    assert.equal(outcome.stopReason, "compacted", JSON.stringify(outcome));
+    assert.equal(events.filter((event) => event.type === "retry").length, 1);
+    assert.equal(outcome.usage.requests, 2, "both requests are counted");
+  } finally {
+    await flaky.close();
+  }
+});
+
+test("a host's session id is the prompt cache key across a restored conversation, and never a gate's id", async () => {
+  const keys: unknown[] = [];
+  const gates: string[] = [];
+  const resolved = resolveModel("faux/scripted", {}, [
+    () => fauxStep({ toolCalls: [{ name: "bash", arguments: { command: "true" } }] }), () => fauxStep({ text: "one" }),
+    () => fauxStep({ toolCalls: [{ name: "bash", arguments: { command: "true" } }] }), () => fauxStep({ text: "two" }),
+  ]);
+  const gate = { rules: [{ tool: "bash" }], provider: { requestApproval: async (request: { gateId: string }) => { gates.push(request.gateId); return { gateId: request.gateId, status: "approved" as const }; } } };
+  const open = (messages?: ReturnType<typeof session>["messages"]) => session([], {
+    sessionId: "chat-1", gate, ...(messages === undefined ? {} : { messages }), model: resolved.model,
+    stream: (model, context, options) => { keys.push(options?.sessionId); return resolved.models.streamSimple(model, context, { ...options, apiKey: "faux" }); },
+  });
+  const first = open();
+  await first.runTurn("first task");
+  await first.close();
+  const second = open(first.messages);
+  try {
+    await second.runTurn("second task");
+  } finally {
+    await second.close();
+  }
+  assert.deepEqual(keys, ["chat-1", "chat-1", "chat-1", "chat-1"]);
+  assert.equal(new Set(gates).size, 2, "the same call in a restored conversation asks again");
+  assert.throws(() => session([], { sessionId: "x".repeat(65) }), /1 to 64 characters/u);
+});
+
 test("exec cells' nested calls go through the same hooks", async () => {
   const seenBefore: CallInfo[] = [];
   let report = "";

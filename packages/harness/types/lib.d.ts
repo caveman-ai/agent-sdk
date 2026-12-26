@@ -512,8 +512,18 @@ export interface ProgramExtras {
 export interface CompactionOptions {
   triggerShare?: number;
   maxTokens?: number;
+  /** Most-recent user turns kept verbatim after the summary (default 0), in at most half of the room under the line. */
   keepRecentTurns?: number;
+  /** At most this many tokens of those turns. */
+  keepRecentTokens?: number;
   estimator?: TokenEstimate;
+}
+
+export interface CompactOptions {
+  signal?: AbortSignal;
+  onEvent?: (event: SessionEvent) => void;
+  /** What the person asked the summary to keep or focus on, in their words. */
+  instructions?: string;
 }
 
 export interface HarnessSessionOptions {
@@ -537,16 +547,24 @@ export interface HarnessSessionOptions {
   compactAt?: number;
   compactMaxTokens?: number;
   compaction?: CompactionOptions;
+  /**
+   * The conversation's own id, sent as the provider's session id and prompt cache key: pass the same one when restoring
+   * a conversation and it goes on reading the same cache. At most 64 characters. Default: a random id per session.
+   */
+  sessionId?: string;
 }
 export declare class HarnessSession {
   constructor(options: HarnessSessionOptions);
   readonly env: ExecEnv;
   readonly model: HarnessModel;
   readonly loadout: Loadout;
+  /** The conversation so far; while a turn runs, every message that has ended, so a host can save it as the turn goes. */
   readonly messages: HarnessMessage[];
   readonly toolNames: string[];
   setModel(model: HarnessModel, effort?: Effort | undefined): void;
   runTurn(content: string | Array<TextPart | ImagePart>, options?: TurnOptions): Promise<TurnOutcome>;
+  /** Compacts the conversation now (a person's `/compact`). `stopReason`: compacted, nothing, aborted, compaction_failed. */
+  compact(options?: CompactOptions): Promise<TurnOutcome>;
   pauseKeepAlive(): void;
   close(): Promise<void>;
 }
