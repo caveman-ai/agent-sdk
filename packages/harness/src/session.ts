@@ -869,7 +869,7 @@ export class HarnessSession {
     for (let attempt = 0; ; attempt++) {
       const started = performance.now();
       try {
-        const stream = await streamFn(config.model, { messages: llm, tools: this.#tools.map(toToolDeclaration) } as never, {
+        const stream = await streamFn(config.model, { messages: llm } as never, { // the tools are on the system message: named again here, they would be sent again
           ...(config.reasoning === undefined ? {} : { reasoning: config.reasoning }), sessionId: this.#sessionId, cacheRetention: config.cacheRetention,
           maxRetries: config.maxRetries, maxTokens: Math.min(this.#model.maxTokens || SUMMARY_MAX_TOKENS, SUMMARY_MAX_TOKENS), signal,
           ...(config.onPayload === undefined ? {} : { onPayload: config.onPayload }),
