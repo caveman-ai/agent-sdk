@@ -41,12 +41,11 @@ import {
   CMD_VAR, currentUid, guardedProcesses, HYGIENE_ENV, hygieneFlags, isBash, offArgvScript, selfKillRefusal, WatchStop, watchStopNote,
   type GuardedProcess, type ShellSettings,
 } from "./hygiene.ts";
+import { CommandOutput } from "./output.ts";
 import type { DirEntry, ExecEnv, ExecOptions, ExecResult, FileStat, ReadRange } from "./types.ts";
 import { envValue, findWindowsBash, taskkillCommand, WINDOWS_ENV_ALLOWLIST, windowsShellNote, type HostEnv, type WindowsBash } from "./windows.ts";
 
-/** Output a command may hold in memory; beyond it bytes are counted, not kept. */
-const CAPTURE_MAX_BYTES = 32 * 1024 * 1024;
-/** After a command exits, how long its pipes may stay open (a backgrounded child holding them). */
+/** After a command exits, how long its output is still taken from pipes a backgrounded child holds open. */
 const PIPE_GRACE_MS = 250;
 /** How often a group whose leader exited is probed for remaining members. */
 const PRUNE_MS = 1_000;
@@ -59,12 +58,7 @@ export const ENV_DEFAULTS: Readonly<Record<string, string>> = { PAGER: "cat", GI
 interface Proc {
   id: string;
   child: ChildProcess;
-  kept: Buffer[];
-  keptBytes: number;
-  totalBytes: number;
-  /** Bytes of `kept` already returned to a caller. */
-  cursor: number;
-  truncated: boolean;
+  output: CommandOutput;
   startedAt: number;
   exitCode: number | null;
   finished: boolean;
@@ -153,30 +147,6 @@ export function killTree(child: Pick<ChildProcess, "pid" | "kill">, env: HostEnv
   } catch {
     fallback();
   }
-}
-
-/** The end of `buffer` that ends on a UTF-8 character boundary. */
-export function utf8End(buffer: Buffer): number {
-  let end = buffer.length;
-  let back = 0;
-  while (back < 4 && end - back - 1 >= 0 && (buffer[end - back - 1]! & 0xc0) === 0x80) back++;
-  const lead = end - back - 1;
-  if (lead < 0) return end;
-  const byte = buffer[lead]!;
-  const need = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
-  return back + 1 < need ? lead : end;
-}
-
-/**
- * How many leading bytes of `chunk` fit in `room` bytes of capture. A chunk that
- * crosses the ceiling keeps its head (pipe chunk sizes vary by host, so dropping
- * it whole made the kept size depend on the machine), cut back to a whole UTF-8
- * character.
- */
-export function keptPrefix(chunk: Buffer, room: number): number {
-  if (chunk.length <= room) return chunk.length;
-  if (room <= 0) return 0;
-  return utf8End(chunk.subarray(0, room));
 }
 
 export function currentUser(): string | undefined {
@@ -279,6 +249,7 @@ export class LocalEnv implements ExecEnv {
     const yieldMs = options.background === true ? 0 : options.yieldMs;
     if (yieldMs === 0) return this.snapshot(proc);
     await this.race(proc, yieldMs, options.signal);
+    if (proc.killed) await this.settled(proc); // stopped while the caller waited: say so, not that it still runs
     return this.snapshot(proc);
   }
 
@@ -297,9 +268,14 @@ export class LocalEnv implements ExecEnv {
     if (!proc.finished) {
       proc.killed = true;
       this.killGroup(proc);
-      await Promise.race([proc.done, new Promise((done) => setTimeout(done, 2_000))]);
+      await this.settled(proc);
     }
     return this.snapshot(proc);
+  }
+
+  /** A killed command's end, or 2 s if it does not come. */
+  private settled(proc: Proc): Promise<void> {
+    return this.race(proc, 2_000);
   }
 
   async readFile(path: string, range?: ReadRange): Promise<Uint8Array> {
@@ -466,7 +442,7 @@ export class LocalEnv implements ExecEnv {
       this.syncReaper();
     }
     const proc: Proc = {
-      id: options.internal === true ? `h${++this.nextInternalId}` : `p${++this.nextId}`, child, kept: [], keptBytes: 0, totalBytes: 0, cursor: 0, truncated: false,
+      id: options.internal === true ? `h${++this.nextInternalId}` : `p${++this.nextId}`, child, output: new CommandOutput(),
       startedAt: performance.now(), exitCode: null, finished: false, done: Promise.resolve(), timedOut: false, killed: false, watchStopped: false,
     };
     if (this.settings.watchStopMs !== undefined) {
@@ -477,14 +453,8 @@ export class LocalEnv implements ExecEnv {
     }
     const onData = (chunk: Buffer) => {
       proc.watch?.feed(chunk);
-      proc.totalBytes += chunk.length;
-      const keep = proc.truncated ? 0 : keptPrefix(chunk, CAPTURE_MAX_BYTES - proc.keptBytes);
-      if (keep > 0) {
-        proc.kept.push(keep === chunk.length ? chunk : chunk.subarray(0, keep));
-        proc.keptBytes += keep;
-      }
-      if (keep < chunk.length) proc.truncated = true;
-      options.onOutput?.(chunk.toString("utf8"));
+      const text = proc.output.push(chunk);
+      if (text !== "") options.onOutput?.(text);
     };
     child.stdout!.on("data", onData);
     child.stderr!.on("data", onData);
@@ -495,11 +465,7 @@ export class LocalEnv implements ExecEnv {
         proc.finished = true;
         proc.watch?.close();
         if (proc.watchStopped && !proc.timedOut && !proc.killed) {
-          const last = proc.kept.at(-1);
-          const note = `${last === undefined || last[last.length - 1] === 0x0a ? "" : "\n"}${watchStopNote(Math.round(this.settings.watchStopMs! / 1000))}\n`;
-          proc.kept.push(Buffer.from(note));
-          proc.keptBytes += note.length;
-          proc.totalBytes += note.length;
+          proc.output.note(watchStopNote(Math.round(this.settings.watchStopMs! / 1000)));
           proc.exitCode = 124;
         } else {
           proc.exitCode = proc.timedOut || proc.killed ? null : code;
@@ -509,16 +475,19 @@ export class LocalEnv implements ExecEnv {
         done();
       };
       child.once("error", () => {
-        proc.kept.push(Buffer.from(`failed to start ${this.shell}\n`));
+        proc.output.note(`failed to start ${this.shell}`);
         finish(127);
       });
       child.once("exit", (code) => {
         exited = true;
         if (child.pid !== undefined) this.leaderExited(child.pid);
-        // A backgrounded grandchild may hold the pipes open: do not wait for it forever.
+        // A backgrounded grandchild may hold the pipes open: do not wait for it forever. It still writes to them, so
+        // they are read to their end, unheard: closed, the next line a server logs would end it (SIGPIPE).
         const grace = setTimeout(() => {
-          child.stdout?.destroy();
-          child.stderr?.destroy();
+          for (const pipe of [child.stdout!, child.stderr!]) {
+            pipe.off("data", onData).resume();
+            (pipe as unknown as { unref?: () => void }).unref?.();
+          }
           finish(code);
         }, PIPE_GRACE_MS);
         child.once("close", () => {
@@ -548,13 +517,12 @@ export class LocalEnv implements ExecEnv {
   }
 
   private async race(proc: Proc, ms: number | undefined, signal?: AbortSignal): Promise<void> {
-    if (proc.finished) return;
+    if (proc.finished || signal?.aborted === true) return;
     const waits: Promise<unknown>[] = [proc.done];
     let timer: NodeJS.Timeout | undefined;
     let onAbort: (() => void) | undefined;
     if (ms !== undefined) waits.push(new Promise((done) => (timer = setTimeout(done, Math.max(0, ms)))));
     if (signal !== undefined) {
-      if (signal.aborted) return;
       waits.push(new Promise<void>((done) => signal.addEventListener("abort", onAbort = () => done(), { once: true })));
     }
     try {
@@ -566,18 +534,12 @@ export class LocalEnv implements ExecEnv {
   }
 
   private snapshot(proc: Proc): ExecResult {
-    const all = proc.kept.length === 1 ? proc.kept[0]! : Buffer.concat(proc.kept);
-    if (proc.kept.length > 1) proc.kept = [all];
-    const end = proc.finished ? all.length : utf8End(all);
-    const output = all.subarray(proc.cursor, end).toString("utf8");
-    proc.cursor = Math.max(proc.cursor, end);
     if (proc.finished) this.procs.delete(proc.id);
     return {
       exitCode: proc.exitCode,
-      output,
-      truncated: proc.truncated,
+      ...proc.output.take(proc.finished),
       durationMs: Math.round(performance.now() - proc.startedAt),
-      totalBytes: proc.totalBytes,
+      totalBytes: proc.output.totalBytes,
       running: !proc.finished,
       ...(proc.finished ? {} : { handle: proc.id }),
       ...(proc.timedOut ? { timedOut: true } : {}),

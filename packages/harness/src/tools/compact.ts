@@ -178,7 +178,7 @@ function sharedState(context: ToolBuildContext): Shared {
         }
       }
       const parts = [body.trim() === "" ? "(no output)" : body.replace(/\n$/u, "")];
-      if (run.truncated) parts.push("[Output beyond the capture limit was dropped.]");
+      if (run.truncated) parts.push("[Earlier output past the capture limit was dropped.]");
       if (run.running) {
         parts.push(`[Still running after ${waitedS}s as process ${run.handle}. Call wait with handle "${run.handle}" for more output, or with kill: true to stop it.]`);
       } else if (run.timedOut === true) {
@@ -373,15 +373,22 @@ const bashTool: Builder = (config, { env }, shared) => {
             flushTimer = setTimeout(flushStream, 40);
           }
         };
+      // Our own switch, not the turn's signal: the env listens to it for the command's whole life, and a command left
+      // running in the background is no longer this call's, so a later stop of the turn does not end it.
+      const cancel = new AbortController();
+      const onAbort = () => cancel.abort(signal?.reason);
+      if (signal?.aborted === true) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
       let run: ExecResult;
       try {
         run = await env.exec(params.command, {
           yieldMs: Math.round(yieldS * 1000),
           timeoutMs: limits.hard_timeout_s * 1000,
-          ...(signal === undefined ? {} : { signal }),
+          signal: cancel.signal,
           ...(onOutput === undefined ? {} : { onOutput }),
         });
       } finally {
+        signal?.removeEventListener("abort", onAbort);
         flushStream();
       }
       const key = run.running ? run.handle! : "out";

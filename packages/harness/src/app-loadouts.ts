@@ -18,7 +18,8 @@
  * Out, in both: the turn-1 environment probe (discovery: it lists a benchmark task's checks, and pings the internet),
  * the separate-environment notes (travel_jit: an app's work is checked where it was made, not in a fresh copy) and the
  * unmet-target push (unmet_target: it reads a wall budget the app does not set). `app.identity` replaces
- * `core.identity`, whose "nobody will answer questions" is false in an app: a person is there.
+ * `core.identity`, whose "nobody will answer questions" is false in an app: a person is there. A command left running
+ * has no hard timeout (0): a dev server lives as long as its session.
  */
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { normalizeLoadout, type Loadout } from "./loadout.ts";
@@ -35,7 +36,7 @@ export const APP_CLAUDE_LOADOUT = {
   prompt: { sections: ["app.identity", "compact.tools", "core.verify", "core.finish"] },
   tools: {
     read: { exposure: "eager", limits: { line_numbers: false } },
-    bash: { exposure: "eager", limits: { default_yield_s: 120, max_yield_s: 600, hard_timeout_s: 3600 } },
+    bash: { exposure: "eager", limits: { default_yield_s: 120, max_yield_s: 600, hard_timeout_s: 0 } },
     wait: { exposure: "eager", limits: { default_s: 120, max_s: 600 } },
     edit: { exposure: "eager", limits: { fuzzy: true } },
     write: { exposure: "eager" },
@@ -55,7 +56,7 @@ export const APP_GPT_LOADOUT = {
   tools: {
     apply_patch: { exposure: "eager" },
     exec: { exposure: "eager", limits: { default_yield_ms: 30000, max_output_tokens: 10000, cell_timeout_s: 3600, mcp_types: true, aliases: true, min_yield_ms: 30000 } },
-    exec_command: { exposure: "eager", limits: { default_yield_ms: 10000, max_yield_ms: 30000, hard_timeout_s: 3600, min_yield_ms: 30000 } },
+    exec_command: { exposure: "eager", limits: { default_yield_ms: 10000, max_yield_ms: 30000, hard_timeout_s: 0, min_yield_ms: 30000 } },
     view_image: { exposure: "eager" },
     wait: { exposure: "eager", limits: { default_yield_ms: 10000, default_max_tokens: 10000, until: true, min_yield_ms: 30000 } },
     write_stdin: { exposure: "eager", limits: { min_poll_ms: 30000, max_poll_ms: 300000 } },

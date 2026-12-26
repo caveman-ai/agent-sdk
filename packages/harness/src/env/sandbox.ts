@@ -47,10 +47,10 @@ import {
   type SandboxFileInfo,
 } from "@caveman-ai/sdk/sandboxes";
 import { fileError } from "./docker.ts";
-import { ENV_DEFAULTS, keptPrefix, utf8End } from "./local.ts";
+import { ENV_DEFAULTS } from "./local.ts";
+import { CommandOutput } from "./output.ts";
 import type { DirEntry, ExecEnv, ExecOptions, ExecResult, FileStat, ReadRange } from "./types.ts";
 
-const CAPTURE_MAX_BYTES = 32 * 1024 * 1024;
 const PIPE_GRACE_MS = 250;
 /** How long a killed command may take to report its end before it is finished here anyway. */
 const KILL_SETTLE_MS = 2_000;
@@ -179,11 +179,7 @@ export interface SandboxEnvOptions {
 
 interface Proc {
   id: string;
-  kept: Buffer[];
-  keptBytes: number;
-  totalBytes: number;
-  cursor: number;
-  truncated: boolean;
+  output: CommandOutput;
   startedAt: number;
   exitCode: number | null;
   finished: boolean;
@@ -757,7 +753,7 @@ export class SandboxEnv implements ExecEnv {
     let onStarted!: (ok: boolean) => void;
     return {
       id: options.internal === true ? `h${++this.#nextInternalId}` : `p${++this.#nextId}`,
-      kept: [], keptBytes: 0, totalBytes: 0, cursor: 0, truncated: false, startedAt: performance.now(), exitCode: null, finished: false,
+      output: new CommandOutput(), startedAt: performance.now(), exitCode: null, finished: false,
       done: new Promise<void>((done) => (settle = done)), settle: () => settle(), timedOut: false, killed: false, timers: [], pid: 0,
       started: new Promise<boolean>((done) => (onStarted = done)), onStarted: (ok) => onStarted(ok),
       control: new SandboxCommand(), abort: new AbortController(), stream: Promise.resolve(), streamEnded: true,
@@ -777,7 +773,7 @@ export class SandboxEnv implements ExecEnv {
       stderr: (chunk) => this.#record(proc, Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)),
       // A signal the computer would not send: end the stream, which kills the group all the same.
       onRefused: (refusal) => { if (refusal.of === "signal") proc.abort.abort(new Error("signal refused")); },
-    }), proc.abort.signal, () => proc.pid === 0 && proc.totalBytes === 0).then((code) => {
+    }), proc.abort.signal, () => proc.pid === 0 && proc.output.totalBytes === 0).then((code) => {
       this.#streamEnd(proc);
       if (proc.pid === 0 && !proc.killed && !proc.timedOut) this.#note(proc, `failed to start in ${this.id} (exit ${code})`);
       this.#finish(proc, proc.pid === 0 && !proc.killed && !proc.timedOut ? 127 : proc.status ?? code);
@@ -874,20 +870,15 @@ export class SandboxEnv implements ExecEnv {
 
   /** A harness line in the command's output, on a line of its own. */
   #note(proc: Proc, text: string): void {
-    const last = proc.kept.length === 0 ? undefined : proc.kept[proc.kept.length - 1]!.at(-1);
-    this.#record(proc, Buffer.from(`${last === undefined || last === 0x0a ? "" : "\n"}[harness: ${text}]\n`));
+    if (proc.finished) return;
+    const line = proc.output.note(`[harness: ${text}]`);
+    proc.onOutput?.(line);
   }
 
   #record(proc: Proc, chunk: Buffer): void {
     if (chunk.length === 0 || proc.finished) return;
-    proc.totalBytes += chunk.length;
-    const keep = proc.truncated ? 0 : keptPrefix(chunk, CAPTURE_MAX_BYTES - proc.keptBytes);
-    if (keep > 0) {
-      proc.kept.push(Buffer.from(chunk.subarray(0, keep)));
-      proc.keptBytes += keep;
-    }
-    if (keep < chunk.length) proc.truncated = true;
-    proc.onOutput?.(chunk.toString("utf8"));
+    const text = proc.output.push(Buffer.from(chunk));
+    if (text !== "") proc.onOutput?.(text);
   }
 
   #finish(proc: Proc, code: number | null): void {
@@ -933,13 +924,12 @@ export class SandboxEnv implements ExecEnv {
   }
 
   async #race(proc: Proc, ms: number | undefined, signal?: AbortSignal): Promise<void> {
-    if (proc.finished) return;
+    if (proc.finished || signal?.aborted === true) return;
     const waits: Promise<unknown>[] = [proc.done];
     let timer: NodeJS.Timeout | undefined;
     let onAbort: (() => void) | undefined;
     if (ms !== undefined) waits.push(new Promise((done) => (timer = setTimeout(done, Math.max(0, ms)))));
     if (signal !== undefined) {
-      if (signal.aborted) return;
       waits.push(new Promise<void>((done) => signal.addEventListener("abort", onAbort = () => done(), { once: true })));
     }
     try {
@@ -951,18 +941,12 @@ export class SandboxEnv implements ExecEnv {
   }
 
   #snapshot(proc: Proc): ExecResult {
-    const all = proc.kept.length === 1 ? proc.kept[0]! : Buffer.concat(proc.kept);
-    if (proc.kept.length > 1) proc.kept = [all];
-    const end = proc.finished ? all.length : utf8End(all);
-    const output = all.subarray(proc.cursor, end).toString("utf8");
-    proc.cursor = Math.max(proc.cursor, end);
     if (proc.finished) this.#procs.delete(proc.id);
     return {
       exitCode: proc.exitCode,
-      output,
-      truncated: proc.truncated,
+      ...proc.output.take(proc.finished),
       durationMs: Math.round(performance.now() - proc.startedAt),
-      totalBytes: proc.totalBytes,
+      totalBytes: proc.output.totalBytes,
       running: !proc.finished,
       ...(proc.finished ? {} : { handle: proc.id }),
       ...(proc.timedOut ? { timedOut: true } : {}),

@@ -3,7 +3,8 @@ import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { keptPrefix, LocalEnv } from "../src/env/local.ts";
+import { LocalEnv } from "../src/env/local.ts";
+import { CommandOutput } from "../src/env/output.ts";
 import { loadEnvVars, parseEnvVars } from "../src/env/vars.ts";
 import { execEnvConformance } from "./env-conformance.ts";
 import { toolSuite } from "./tool-suite.ts";
@@ -12,17 +13,31 @@ const makeLocal = async () => new LocalEnv({ cwd: realpathSync(mkdtempSync(join(
 execEnvConformance("LocalEnv", makeLocal);
 toolSuite("LocalEnv", makeLocal);
 
-test("capture keeps the head of a chunk that crosses the ceiling, on a whole character", () => {
-  const ascii = Buffer.from("abcdefgh");
-  assert.equal(keptPrefix(ascii, 100), 8);
-  assert.equal(keptPrefix(ascii, 8), 8);
-  assert.equal(keptPrefix(ascii, 5), 5);
-  assert.equal(keptPrefix(ascii, 0), 0);
-  assert.equal(keptPrefix(ascii, -3), 0);
-  const euro = Buffer.from("a\u20acb");
-  assert.equal(keptPrefix(euro, 2), 1);
-  assert.equal(keptPrefix(euro, 3), 1);
-  assert.equal(keptPrefix(euro, 4), 4);
+test("a command's unseen output: the newest bytes up to the limit, whole characters, each byte seen once", () => {
+  const output = new CommandOutput(8);
+  output.push(Buffer.from("abc"));
+  output.push(Buffer.from("def"));
+  assert.deepEqual(output.take(false), { output: "abcdef", truncated: false });
+  assert.deepEqual(output.take(false), { output: "", truncated: false });
+  output.push(Buffer.from("0123"));
+  output.push(Buffer.from("456789"));
+  assert.deepEqual(output.take(false), { output: "23456789", truncated: true }, "the oldest are dropped");
+  output.push(Buffer.from("z"));
+  assert.deepEqual(output.take(false), { output: "z", truncated: false }, "what a view returned does not count against the next");
+  output.push(Buffer.from("a\u20ac3456789").subarray(0, 11));
+  assert.deepEqual(output.take(true), { output: "3456789", truncated: true }, "a character cut at the start is dropped whole");
+  const euro = Buffer.from("\u20ac");
+  assert.equal(output.push(euro.subarray(0, 1)) + output.push(euro.subarray(1)), "\u20ac", "a live view gets whole characters");
+  assert.equal(output.take(true).output, "\u20ac");
+  output.push(Buffer.from("half"));
+  output.note("told");
+  output.note("again");
+  assert.equal(new CommandOutput().note("first"), "first\n");
+  assert.deepEqual(output.take(true), { output: "ld\nagain\n".slice(-8), truncated: true });
+  const many = new CommandOutput(1000);
+  for (let i = 0; i < 200_000; i++) many.push(Buffer.from([97 + (i % 26)]));
+  assert.equal(many.totalBytes, 200_022 - 22);
+  assert.equal(many.take(true).output.length, 1000);
 });
 
 test("env vars: image_env.py JSON or KEY=VALUE lines; --env-json wins; bad input fails", () => {
