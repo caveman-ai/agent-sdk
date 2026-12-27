@@ -379,7 +379,11 @@ export class JsonlThreadStore implements ThreadStore {
   async createThread(input: CreateThreadInput = {}): Promise<ThreadRecord> {
     const id = input.id ?? `thr_${randomUUID().slice(0, 12)}`;
     assertSafeThreadId(id);
-    const existing = await this.load(id);
+    return this.withThreadLock(id, () => this.createThreadUnlocked(id, input));
+  }
+
+  private async createThreadUnlocked(id: string, input: CreateThreadInput): Promise<ThreadRecord> {
+    const existing = await this.loadUnlocked(id);
     if (existing) throw new Error(`Thread already exists: ${id}`);
     const now = new Date().toISOString();
     const record: ThreadRecord = {

@@ -184,3 +184,23 @@ test("JSONL repair survives cache churn while a failed append is pending", async
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("JSONL store accepts one concurrent creation per thread ID", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agent-jsonl-create-"));
+  try {
+    const store = new JsonlThreadStore({ dir });
+    const results = await Promise.allSettled(
+      ["first", "second", "third", "fourth"].map((title) => store.createThread({ id: "shared", title })),
+    );
+    const created = results.filter((result) => result.status === "fulfilled");
+    assert.equal(created.length, 1);
+    for (const result of results) {
+      if (result.status === "rejected") assert.match(result.reason.message, /^Thread already exists: shared$/);
+    }
+    const winner = created[0]!.value;
+    assert.deepEqual(await store.getThread("shared"), winner);
+    assert.deepEqual(await new JsonlThreadStore({ dir }).getThread("shared"), winner);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
