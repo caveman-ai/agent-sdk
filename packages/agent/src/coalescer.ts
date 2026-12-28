@@ -18,14 +18,22 @@ export interface LiveEventCoalescerOptions {
 function deltaKey(event: EphemeralDeltaEvent): string {
   switch (event.type) {
     case "agent.message.delta":
-      return `msg:${event.data.turn_id ?? ""}`;
+      return `msg:${event.data.turn_id ?? ""}:${event.data.item_id ?? ""}`;
     case "agent.thinking.delta":
-      return `think:${event.data.turn_id ?? ""}`;
+      return `think:${event.data.turn_id ?? ""}:${event.data.item_id ?? ""}`;
+    case "agent.tool_use.delta":
+      return `tooluse:${event.data.id}`;
     case "agent.tool_output.delta":
       return `tool:${event.data.tool_use_id}:${event.data.stream ?? "combined"}`;
+    case "agent.ui.block.delta":
+      return `ui:${event.data.id}`;
     case "plan.delta":
       return `plan:${event.data.plan_id}`;
   }
+}
+
+function deltaSize(event: EphemeralDeltaEvent): number {
+  return event.type === "agent.ui.block.delta" ? event.data.fallback_markdown.length : event.data.delta.length;
 }
 
 function mergeDelta(a: EphemeralDeltaEvent, b: EphemeralDeltaEvent): EphemeralDeltaEvent {
@@ -37,6 +45,7 @@ function mergeDelta(a: EphemeralDeltaEvent, b: EphemeralDeltaEvent): EphemeralDe
       data: {
         delta: a.data.delta + b.data.delta,
         ...(b.data.turn_id === undefined ? {} : { turn_id: b.data.turn_id }),
+        ...(b.data.item_id === undefined ? {} : { item_id: b.data.item_id }),
       },
     };
   }
@@ -46,6 +55,20 @@ function mergeDelta(a: EphemeralDeltaEvent, b: EphemeralDeltaEvent): EphemeralDe
       type: "agent.thinking.delta",
       created_at: b.created_at,
       data: {
+        delta: a.data.delta + b.data.delta,
+        ...(b.data.turn_id === undefined ? {} : { turn_id: b.data.turn_id }),
+        ...(b.data.item_id === undefined ? {} : { item_id: b.data.item_id }),
+      },
+    };
+  }
+  if (a.type === "agent.tool_use.delta" && b.type === "agent.tool_use.delta") {
+    return {
+      seq: b.seq,
+      type: "agent.tool_use.delta",
+      created_at: b.created_at,
+      data: {
+        id: b.data.id,
+        ...(b.data.name === undefined ? (a.data.name === undefined ? {} : { name: a.data.name }) : { name: b.data.name }),
         delta: a.data.delta + b.data.delta,
         ...(b.data.turn_id === undefined ? {} : { turn_id: b.data.turn_id }),
       },
@@ -62,6 +85,10 @@ function mergeDelta(a: EphemeralDeltaEvent, b: EphemeralDeltaEvent): EphemeralDe
         ...(b.data.stream === undefined ? {} : { stream: b.data.stream }),
       },
     };
+  }
+  if (a.type === "agent.ui.block.delta" && b.type === "agent.ui.block.delta") {
+    // Latest compiled partial snapshot supersedes the previous one for the same block id.
+    return b;
   }
   if (a.type === "plan.delta" && b.type === "plan.delta") {
     return {
@@ -106,7 +133,7 @@ export class LiveEventCoalescer {
     const key = deltaKey(event);
     if (this.pending !== null && this.pendingKey === key) {
       this.pending = mergeDelta(this.pending, event);
-      if (this.pending.data.delta.length >= this.maxBufferChars) {
+      if (deltaSize(this.pending) >= this.maxBufferChars) {
         this.flush();
       }
       return;
@@ -120,7 +147,7 @@ export class LiveEventCoalescer {
     this.pending = event;
     this.pendingKey = key;
 
-    if (this.windowMs === 0 || event.data.delta.length >= this.maxBufferChars) {
+    if (this.windowMs === 0 || deltaSize(event) >= this.maxBufferChars) {
       this.flush();
       return;
     }

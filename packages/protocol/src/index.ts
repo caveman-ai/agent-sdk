@@ -1,4 +1,5 @@
 export * from "./events.js";
+export * from "./ui.js";
 
 export const PROTOCOL_VERSION = "1.0.0" as const;
 
