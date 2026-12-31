@@ -258,7 +258,7 @@
       }
     },
     "checkpoint": {
-      "description": "A turn checkpoint binding the session event seq with its Drive commit seqs and Firecracker snapshot id for time-travel fork and replay.",
+      "description": "A turn checkpoint binding the session event seq with its Drive commit seqs and sandbox snapshot id for time-travel fork and replay.",
       "type": "object",
       "required": ["checkpoint_seq"],
       "properties": {

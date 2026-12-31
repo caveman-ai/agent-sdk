@@ -207,7 +207,7 @@ Run the exact same agent definition on Caveman Cloud by passing your API key to 
 | `HarnessSession` | Multi-turn session with steering, `beforeCall`/`afterCall` hooks (including nested QuickJS cell &amp; MCP calls), Caveman Gate enforcement, 270 s cache keepalive, prefix-preserving compaction, and `portableMessages()` |
 | `appLoadoutFor(model)` / `appLoadouts()` | Production loadouts: `app-gpt` (Codex `exec` surface), `app-claude` (5-tool compact surface + keepalive), `app-code`, and `app-general` (host tools &amp; MCP only) |
 | `normalizeLoadout()` / `loadoutHash()` | Fail-closed loadout schema validation and canonical SHA-256 identity |
-| `LocalEnv` / `DockerEnv` / `SandboxEnv` | One-round-trip `ExecEnv` backends (allowlisted host POSIX + Windows Git Bash, `docker exec` containers, and Caveman Cloud Firecracker sandboxes) |
+| `LocalEnv` / `DockerEnv` / `SandboxEnv` | One-round-trip `ExecEnv` backends (allowlisted host POSIX + Windows Git Bash, `docker exec` containers, and Caveman Cloud sandboxes) |
 | `connectMcp()` / `mcpDirectTools()` | Stdio &amp; streamable HTTP MCP client wired into QuickJS code-mode cells or direct tools |
 | `resolveHarnessModel()` / `toHarnessTool()` | Turnkey `"provider/model"` resolution and `@caveman-ai/agent` `tool()` adapter |
 
