@@ -32,7 +32,7 @@ Every environment implements the same file and command interface so the same age
 
 - **`LocalEnv`** runs commands directly on the host with an explicit environment allowlist (`inheritEnv: false`).
 - **`DockerEnv`** runs commands inside a local container image with mounted workspace isolation.
-- **`SandboxEnv`** delegates file and shell calls to a Caveman Cloud Firecracker microVM via `@caveman-ai/sdk/sandboxes`. API keys stay on the host and never enter the sandbox.
+- **`SandboxEnv`** delegates file and shell calls to an isolated Caveman Cloud microVM via `@caveman-ai/sdk/sandboxes`. API keys stay on the host and never enter the sandbox.
 
 ## Programmatic usage
 

@@ -183,7 +183,7 @@ export async function startSandboxFake(key = "cave_live_sandbox_fake", options: 
     return computer;
   };
   const answer = (c: FakeComputer) => ({
-    id: c.id, organization_id: "org_fake", name: c.id, driver: "firecracker", size: c.size, desired_state: c.desired_state, observed_state: c.observed_state,
+    id: c.id, organization_id: "org_fake", name: c.id, driver: "cloud", size: c.size, desired_state: c.desired_state, observed_state: c.observed_state,
     created_at: "2026-11-20T00:00:00Z", bare: true, image: "bare", sleep_after_seconds: c.sleep_after_seconds, idle: c.idle, ...(c.network === undefined ? {} : { network: c.network }),
   });
   const refuse = (res: import("node:http").ServerResponse, status: number, code: string, message: string, details?: Record<string, unknown>) =>
