@@ -154,7 +154,12 @@ def traced(name: str, fn: Callable[..., Any], *args: Any, kind: str = "tool", **
     try:
         res = fn(*args, **kwargs)
         if inspect.isawaitable(res):
+            # The awaitable runs later, possibly in another Context (asyncio.run, gather),
+            # so release the sync token now and set a fresh one inside the coroutine.
+            _current_parent_span.reset(token)
+
             async def _await_and_record() -> Any:
+                inner = _current_parent_span.set(span_id)
                 try:
                     val = await res
                     _record_span(name, kind, started, _iso_now(), span_id, parent_id, {"args": args, "kwargs": kwargs}, val)
@@ -163,7 +168,7 @@ def traced(name: str, fn: Callable[..., Any], *args: Any, kind: str = "tool", **
                     _record_span(name, kind, started, _iso_now(), span_id, parent_id, {"args": args, "kwargs": kwargs}, error=str(exc))
                     raise
                 finally:
-                    _current_parent_span.reset(token)
+                    _current_parent_span.reset(inner)
             return _await_and_record()
         _record_span(name, kind, started, _iso_now(), span_id, parent_id, {"args": args, "kwargs": kwargs}, res)
         _current_parent_span.reset(token)
@@ -245,7 +250,10 @@ def wrap_agent(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
         try:
             res = fn(*args, **kwargs)
             if inspect.isawaitable(res):
+                _current_parent_span.reset(token)
+
                 async def _await_agent() -> Any:
+                    inner = _current_parent_span.set(span_id)
                     try:
                         val = await res
                         _record_span(name, "agent", started, _iso_now(), span_id, parent_id, inp, val)
@@ -254,7 +262,7 @@ def wrap_agent(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
                         _record_span(name, "agent", started, _iso_now(), span_id, parent_id, inp, error=str(exc))
                         raise
                     finally:
-                        _current_parent_span.reset(token)
+                        _current_parent_span.reset(inner)
                 return _await_agent()
             if inspect.isgenerator(res):
                 chunks = list(res)
